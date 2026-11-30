@@ -1091,6 +1091,8 @@ def _dispersion_residuals(params, dataset, dispersion_fn, s_i_hat):
         if general:
             # Elliptical / per-channel source: the analytic stress fixes the retarder axis,
             # so compare against the retardances consistent with the measurement on that axis.
+            # Channels whose source is parallel to the axis have no candidates and contribute a
+            # zero residual (no information), not a spurious one.
             two_theta = np.arctan2(2 * sigma_xy, sigma_xx - sigma_yy)
             n_max = int(np.ceil(np.nanmax(phi_true) / (2 * np.pi))) + 1 if phi_true.size else 1
             cand = _general_retardance_candidates(measured, s_channels, two_theta, n_max)
@@ -1586,8 +1588,8 @@ def optics_checks(detector_correction, S_i_hat=None, source_diagnostics=None, no
         S = np.asarray(S_i_hat, dtype=float)
         dolp = np.asarray(source_diagnostics["measured_dolp"], dtype=float)
         std = np.max(np.asarray(source_diagnostics["spatial_std_S1_S2"], dtype=float), axis=-1)
-        nominal = np.asarray(nominal_S_i_hat if nominal_S_i_hat is not None else S[0], dtype=float)
-        circular = nominal.ndim == 1 and abs(nominal[2]) > 0.5
+        nominal = source_stokes_per_channel(nominal_S_i_hat if nominal_S_i_hat is not None else S, S.shape[0])
+        circular = bool(np.all(np.abs(nominal[:, 2]) > 0.5))
         if circular:
             ell = np.asarray(source_diagnostics["ellipticity_deg"], dtype=float)
             lin = np.linalg.norm(S[:, :2], axis=-1)
@@ -1677,7 +1679,8 @@ def characterise_optics(config):
         )
         diagnostics["source"] = "measured"
 
-    checks = optics_checks(correction, S_i_hat, diagnostics, nominal)
+    nominal_channels = None if nominal is None else source_stokes_per_channel(nominal, n_channels)
+    checks = optics_checks(correction, S_i_hat, diagnostics, nominal_channels)
 
     output_profile = config.get("output_profile", "optics_profile.json")
     output_report = config.get("output_report", os.path.splitext(output_profile)[0] + "_report.md")

@@ -371,3 +371,63 @@ def test_fresh_dark_keeps_stored_gain_and_efficiency():
         linear_blank=frame(np.tile([1.0, 0, 0], (3, 1)), shape[:2]), base=stored
     )
     assert np.allclose(again["analyser_efficiency"], EFFICIENCY)
+
+
+def test_channel_with_source_along_axis_is_ignored():
+    """A channel whose linear source is parallel to the retarder axis carries no information."""
+    source = np.array([[1.0, 0.0, 0.0], qwp_source()[1], qwp_source()[2]])
+    delta_sigma = np.linspace(2e3, 4e4, 50)
+    sxx = 0.5 * delta_sigma  # theta = 0: axis along x, parallel to channel 0's source
+    S = np.stack(
+        [
+            predict_stokes(
+                sxx, -sxx, np.zeros_like(sxx), C_TRUE[c], 1.0, THICKNESS, WAVELENGTHS[c], source[c]
+            )
+            for c in range(3)
+        ],
+        axis=1,
+    )
+    _, ds_fit = invert_general_source(S, source, WAVELENGTHS, C_TRUE, 1.0, THICKNESS, sigma_max=5e4)
+    assert np.allclose(ds_fit, delta_sigma, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "source, expect_unwrap",
+    [
+        (np.tile([0.6, 0.0, 0.8], (3, 1)), False),  # elliptical: axis branch is physical
+        (qwp_source(), False),
+        (np.array([[1.0, 0.0, 0.0], [0.99, 0.141, 0.0], [0.98, 0.199, 0.0]]), True),  # purely linear
+    ],
+)
+def test_quarter_turn_unwrapping_only_for_purely_linear_sources(monkeypatch, source, expect_unwrap):
+    import photoelastimetry.seeding as seeding
+
+    calls = []
+
+    def spy(theta, quality=None):
+        calls.append(theta)
+        return theta
+
+    monkeypatch.setattr(seeding, "unwrap_angles_graph_cut", spy)
+    stokes, _, _ = disk_stokes(source, load=20.0, size=16)
+    data = np.zeros(stokes.shape[:3] + (4,))
+    data[..., 0], data[..., 2] = 0.5 * (1 + stokes[..., 0]), 0.5 * (1 - stokes[..., 0])
+    data[..., 1], data[..., 3] = 0.5 * (1 + stokes[..., 1]), 0.5 * (1 - stokes[..., 1])
+    seeding.phase_decomposed_seeding(data, WAVELENGTHS, C_TRUE, 1.0, THICKNESS, S_i_hat=source, sigma_max=4e4)
+    assert bool(calls) == expect_unwrap
+
+
+def test_characterise_optics_accepts_two_component_nominal(tmp_path):
+    shape = (8, 9, 3, 4)
+    lin = np.broadcast_to(camera(np.tile([1.0, 0, 0], (3, 1))), shape)
+    config = {
+        "dark_frame_file": _save(tmp_path, "d.npy", np.broadcast_to(OFFSET, shape)),
+        "flat_frame_file": _save(tmp_path, "flat.npy", np.broadcast_to(camera(np.zeros((3, 3))), shape)),
+        "linear_blank_frame_file": _save(tmp_path, "lin.npy", lin),
+        "source_blank_frame_file": _save(tmp_path, "src.npy", lin),
+        "S_i_hat": [1, 0],
+        "output_profile": str(tmp_path / "optics.json"),
+    }
+    result = calibrate.characterise_optics(config)
+    assert np.allclose(result["profile"]["S_i_hat"], np.tile([1.0, 0, 0], (3, 1)), atol=1e-9)
+    assert any("Linear source DoLP" in msg for _, msg in result["checks"])

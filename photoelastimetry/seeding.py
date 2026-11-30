@@ -5,6 +5,7 @@ This module implements the phase decomposed seeding method described in the pape
 to provide resolved optical retardance and stress invariants for later recovery.
 """
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -85,6 +86,11 @@ def _is_ideal_shared_source(S_channels, tol=1e-9):
     return abs(s[2]) <= tol or (abs(s[0]) <= tol and abs(s[1]) <= tol)
 
 
+# Smallest perpendicular source component (relative to the retarder axis) for which a channel
+# is treated as carrying retardance information.
+_MIN_SOURCE_LEVER = 1e-6
+
+
 def _general_retardance_candidates(s_lin, S_in, two_theta, n_max):
     """
     Candidate retardances for a linear retarder at fixed axis angle acting on any source state.
@@ -108,7 +114,8 @@ def _general_retardance_candidates(s_lin, S_in, two_theta, n_max):
     Returns
     -------
     ndarray, shape (P, C, K)
-        Candidate retardances (radians); NaN where negative.
+        Candidate retardances (radians); NaN where negative, and all NaN for a channel whose
+        source is parallel to the retarder axis (it carries no retardance information).
     """
     c2 = np.cos(two_theta)[:, np.newaxis]
     s2 = np.sin(two_theta)[:, np.newaxis]
@@ -118,7 +125,10 @@ def _general_retardance_candidates(s_lin, S_in, two_theta, n_max):
     R = np.hypot(u, w)
     phi = np.arctan2(w, u)
     m = -s2 * s_lin[..., 0] + c2 * s_lin[..., 1]
-    beta = np.arccos(np.clip(np.divide(m, R, out=np.zeros_like(m), where=R > 1e-12), -1.0, 1.0))
+    # When the source lies along the retarder axis (R -> 0) the channel carries no retardance
+    # information: return no candidates rather than inventing beta = pi/2 ones.
+    informative = R > _MIN_SOURCE_LEVER
+    beta = np.arccos(np.clip(np.divide(m, R, out=np.zeros_like(m), where=informative), -1.0, 1.0))
 
     orders = 2 * np.pi * np.arange(-1, n_max + 2)
     cands = np.concatenate(
@@ -128,6 +138,7 @@ def _general_retardance_candidates(s_lin, S_in, two_theta, n_max):
         ],
         axis=-1,
     )
+    cands = np.where(informative[..., np.newaxis], cands, np.nan)
     return np.where(cands >= -1e-9, np.maximum(cands, 0.0), np.nan)
 
 
@@ -198,6 +209,10 @@ def invert_general_source(S_m_hat, S_i_hat, wavelengths, C_values, nu, L, sigma_
     for branch in (0.0, np.pi):
         two_theta = two_theta_0 + branch
         cand = _general_retardance_candidates(s, S_in, two_theta, n_max) * factor[:, np.newaxis]
+        # Channels with no candidates at all carry no information on this branch; they are left
+        # out of the agreement test. (Decided before the sigma_max cut, which instead rules out
+        # informative channels whose every candidate is too large.)
+        informative = np.any(np.isfinite(cand), axis=-1)
         if limit is not None:
             cand = np.where(cand <= limit, cand, np.nan)
         filled = np.where(np.isnan(cand), np.inf, cand)
@@ -210,12 +225,16 @@ def invert_general_source(S_m_hat, S_i_hat, wavelengths, C_values, nu, L, sigma_
                     continue
                 idx = np.argmin(np.abs(filled - target[:, np.newaxis, np.newaxis]), axis=-1)
                 chosen = np.take_along_axis(filled, idx[..., np.newaxis], axis=-1)[..., 0]
-                ok &= np.all(np.isfinite(chosen), axis=-1)
-                metric = np.where(ok, np.var(np.where(ok[:, np.newaxis], chosen, 0.0), axis=-1), np.inf)
+                ok &= np.all(np.isfinite(chosen) | ~informative, axis=-1)
+                used = np.where(ok[:, np.newaxis] & informative, chosen, np.nan)
+                with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows are masked by ok
+                    metric = np.where(ok, np.nanvar(used, axis=-1), np.inf)
+                    median = np.nanmedian(used, axis=-1)
                 better = metric < best_metric
                 if np.any(better):
                     best_metric[better] = metric[better]
-                    best_sigma[better] = np.median(chosen[better], axis=-1)
+                    best_sigma[better] = median[better]
                     best_two_theta[better] = two_theta[better]
 
     theta = 0.5 * best_two_theta
@@ -689,8 +708,9 @@ def phase_decomposed_seeding(
         theta, delta_sigma = invert_general_source(
             S_m_hat, S_channels, wavelengths, C_values, nu, L, sigma_max=sigma_max, n_max=n_max
         )
-        if np.mean(np.abs(S_channels[:, 2])) <= 0.9:
-            # Near-linear sources cannot distinguish theta from theta + pi/2.
+        if np.all(np.abs(S_channels[:, 2]) <= 1e-9):
+            # Purely linear sources cannot distinguish theta from theta + pi/2. Any S3 != 0 makes
+            # the two axis branches physically different and the inversion has already chosen.
             theta = unwrap_angles_graph_cut(theta, quality=delta_sigma)
         return _finish_seed(delta_sigma, theta, wavelengths, C_values, nu, L, correction_params)
 
