@@ -252,6 +252,21 @@ def test_calibration_with_measured_elliptical_source(tmp_path):
     assert np.asarray(loaded["S_i_hat"]).shape == (3, 3)
     assert "detector_correction" in loaded
 
+    # Same calibration using a separately characterised optics profile instead of raw references.
+    optics_config = {key: config[key] for key in calibrate.OPTICS_REFERENCE_KEYS}
+    optics_config.update(
+        S_i_hat=[0, 0, 1], source_blank_roi=[0, 5, 0, 5], output_profile=str(tmp_path / "optics.json")
+    )
+    optics = calibrate.characterise_optics(optics_config)
+    via_optics = {k: v for k, v in config.items() if k not in calibrate.OPTICS_REFERENCE_KEYS}
+    via_optics.pop("source_blank_roi")
+    via_optics["fit"] = {k: v for k, v in config["fit"].items() if k != "S_i_hat"}
+    via_optics["optics_file"] = optics["profile_file"]
+    via_optics["output_profile"] = str(tmp_path / "profile_optics.json")
+    result2 = calibrate.run_calibration(via_optics)
+    assert np.allclose(result2["profile"]["S_i_hat"], source, atol=1e-6)
+    assert np.allclose(result2["profile"]["C"], C_TRUE, rtol=1e-3)
+
 
 def test_legacy_blank_frame_file_key_is_rejected(tmp_path):
     config = {
@@ -265,3 +280,94 @@ def test_legacy_blank_frame_file_key_is_rejected(tmp_path):
     with pytest.warns(UserWarning):
         with pytest.raises(ValueError, match="flat_frame_file"):
             calibrate.validate_calibration_config(config)
+
+
+def _save(tmp_path, name, arr):
+    path = tmp_path / name
+    io.save_image(str(path), np.asarray(arr, dtype=np.float32))
+    return str(path)
+
+
+def _optics_config(tmp_path, shape=(8, 9, 3, 4)):
+    return {
+        "dark_frame_file": [_save(tmp_path, "d0.npy", np.broadcast_to(OFFSET, shape))] * 2,
+        "flat_frame_file": _save(tmp_path, "flat.npy", np.broadcast_to(camera(np.zeros((3, 3))), shape)),
+        "linear_blank_frame_file": _save(
+            tmp_path, "lin.npy", np.broadcast_to(camera(np.tile([1.0, 0, 0], (3, 1))), shape)
+        ),
+        "source_blank_frame_file": _save(tmp_path, "src.npy", np.broadcast_to(camera(qwp_source()), shape)),
+        "S_i_hat": [0, 0, 1],
+        "output_profile": str(tmp_path / "optics" / "optics_profile.json"),
+    }
+
+
+def test_characterise_optics_writes_profile_report_and_checks(tmp_path):
+    result = calibrate.characterise_optics(_optics_config(tmp_path))
+    profile = calibrate.load_optics_profile(result["profile_file"])
+    assert np.allclose(profile["S_i_hat"], qwp_source(), atol=1e-6)
+    assert np.allclose(profile["detector_correction"]["analyser_efficiency"], EFFICIENCY)
+    assert (tmp_path / "optics" / "optics_profile_report.md").exists()
+    assert not [msg for level, msg in result["checks"] if level == "warn"]
+
+
+def test_characterise_optics_flags_polarised_flat(tmp_path):
+    config = _optics_config(tmp_path)
+    # A "flat" that is partly polarised (e.g. by an oblique reflection).
+    config["flat_frame_file"] = _save(
+        tmp_path, "badflat.npy", np.broadcast_to(camera(np.tile([0.15, 0, 0], (3, 1))), (8, 9, 3, 4))
+    )
+    result = calibrate.characterise_optics(config)
+    assert any(level == "warn" and "gain" in msg for level, msg in result["checks"])
+
+
+def test_image_to_stress_uses_optics_file(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from photoelastimetry import main
+
+    optics = calibrate.characterise_optics(_optics_config(tmp_path))
+    raw = np.broadcast_to(camera(np.zeros((3, 3))), (8, 9, 3, 4))
+    seeding = MagicMock(side_effect=RuntimeError("stop"))
+    monkeypatch.setattr(main.photoelastimetry.seeding, "phase_decomposed_seeding", seeding)
+    params = {
+        "input_filename": _save(tmp_path, "input.npy", raw),
+        "optics_file": optics["profile_file"],
+        "C": C_TRUE.tolist(),
+        "thickness": THICKNESS,
+        "wavelengths": [650, 550, 450],
+        "debug": False,
+    }
+    with pytest.raises(RuntimeError, match="stop"):
+        main.image_to_stress(params)
+    corrected = seeding.call_args.args[0]
+    assert np.allclose(corrected[0, 0], corrected[0, 0, :, :1])  # gains removed
+    assert np.allclose(seeding.call_args.kwargs["S_i_hat"], qwp_source(), atol=1e-6)
+
+    # A per-experiment blank_roi re-measures the source, with handedness from the optics profile.
+    params["blank_roi"] = [0, 4, 0, 4]
+    params["source_blank"] = _optics_config(tmp_path)["source_blank_frame_file"]
+    with pytest.raises(RuntimeError, match="stop"):
+        main.image_to_stress(params)
+    assert np.allclose(seeding.call_args.kwargs["S_i_hat"], qwp_source(), atol=1e-6)
+
+
+def test_fresh_dark_keeps_stored_gain_and_efficiency():
+    shape = (5, 6, 3, 4)
+    stored = reference.compute_detector_correction(
+        dark=np.broadcast_to(OFFSET, shape).copy(),
+        flat=frame(np.zeros((3, 3)), shape[:2]),
+        linear_blank=frame(np.tile([1.0, 0, 0], (3, 1)), shape[:2]),
+    )
+    new_offset = OFFSET + 3.0
+    updated = reference.compute_detector_correction(
+        dark=np.broadcast_to(new_offset, shape).copy(), base=stored
+    )
+    assert np.allclose(updated["offset"], new_offset)
+    assert np.allclose(updated["gain"], stored["gain"])
+    assert np.allclose(updated["analyser_efficiency"], stored["analyser_efficiency"])
+
+    # Re-measuring the linear blank on top of a stored correction gives the same efficiency.
+    again = reference.compute_detector_correction(
+        linear_blank=frame(np.tile([1.0, 0, 0], (3, 1)), shape[:2]), base=stored
+    )
+    assert np.allclose(again["analyser_efficiency"], EFFICIENCY)

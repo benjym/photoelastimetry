@@ -59,6 +59,15 @@ def _apply_reference_corrections(data, params):
 
     n_channels = data.shape[2]
     profile = params.get("_calibration_profile")
+    optics = params.get("_optics_profile")
+    stored = None
+    if optics is not None:
+        stored = optics["detector_correction"]
+    elif profile is not None:
+        stored = profile["detector_correction"]
+        if "gain" not in stored:  # legacy polarised-blank flat field: cannot be combined
+            stored = None if any(key in params for key in _DIRECT_DETECTOR_KEYS) else stored
+
     if any(key in params for key in _DIRECT_DETECTOR_KEYS):
         refs = {
             key: photoelastimetry.reference.load_reference(params[key]) if key in params else None
@@ -71,11 +80,10 @@ def _apply_reference_corrections(data, params):
             linear_blank=refs["linear_blank"],
             flat_roi=params.get("flat_roi"),
             linear_blank_roi=params.get("linear_blank_roi"),
+            base=stored,
         )
-    elif profile is not None:
-        correction = profile["detector_correction"]
     else:
-        correction = None
+        correction = stored
 
     corrected = photoelastimetry.reference.apply_detector_correction(data, correction)
 
@@ -108,12 +116,20 @@ def _merge_params_with_calibration(params, fallback_params=None):
     Precedence order is:
     1) explicit params
     2) fallback params
-    3) calibration profile for C/S_i_hat/wavelengths
+    3) optics profile (``optics_file``) for S_i_hat
+    4) calibration profile for C/S_i_hat/wavelengths
     """
     merged = {}
     if fallback_params:
         merged.update(fallback_params)
     merged.update(params)
+
+    optics_file = merged.get("optics_file")
+    if optics_file is not None:
+        optics = photoelastimetry.calibrate.load_optics_profile(optics_file)
+        merged["_optics_profile"] = optics
+        if "S_i_hat" not in merged and "S_i_hat" in optics:
+            merged["S_i_hat"] = optics["S_i_hat"]
 
     calibration_file = merged.get("calibration_file")
     if calibration_file is None:
@@ -538,6 +554,26 @@ def cli_stress_to_image():
 
     params = json5.load(open(args.json_filename, "r"))
     stress_to_image(params)
+
+
+def cli_characterise_optics():
+    """Command line interface for camera/light-source characterisation."""
+    parser = argparse.ArgumentParser(
+        description="Characterise camera and light source from dark, flat and blank reference images."
+    )
+    parser.add_argument("json_filename", type=str, help="Path to the optics JSON5 parameter file.")
+    args = parser.parse_args()
+
+    with open(args.json_filename, "r") as f:
+        params = json5.load(f)
+
+    result = photoelastimetry.calibrate.characterise_optics(params)
+    for level, message in result["checks"]:
+        print(f"[{level.upper():4s}] {message}")
+    if "S_i_hat" in result["profile"]:
+        print(f"Measured S_i_hat per colour: {np.round(result['profile']['S_i_hat'], 4).tolist()}")
+    print(f"Wrote optics profile: {result['profile_file']}")
+    print(f"Wrote optics report: {result['report_file']}")
 
 
 def cli_calibrate():

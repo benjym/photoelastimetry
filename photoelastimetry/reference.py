@@ -110,7 +110,7 @@ def identity_detector_correction(n_channels):
 
 
 def compute_detector_correction(
-    n_channels=None, dark=None, flat=None, linear_blank=None, flat_roi=None, linear_blank_roi=None
+    n_channels=None, dark=None, flat=None, linear_blank=None, flat_roi=None, linear_blank_roi=None, base=None
 ):
     """
     Build the detector correction from whichever reference stacks are available.
@@ -129,6 +129,10 @@ def compute_detector_correction(
         Gives the analyser efficiency ``D`` per channel.
     flat_roi, linear_blank_roi : list, optional
         ``[x1, x2, y1, y2]`` regions used for the medians.
+    base : dict, optional
+        Existing correction (e.g. from an optics profile). Parts without a new reference are
+        kept from it, so a fresh dark replaces only the offset while the stored per-angle gains
+        and analyser efficiency (relative quantities) still apply.
 
     Returns
     -------
@@ -146,14 +150,20 @@ def compute_detector_correction(
             raise ValueError(f"Reference stacks must have shape [H, W, {n_channels}, 4]; got {ref.shape}.")
 
     correction = identity_detector_correction(n_channels)
+    if base is not None:
+        for key in ("offset", "gain", "analyser_efficiency"):
+            if key in base:
+                correction[key] = base[key]
+        if np.asarray(correction["gain"]).shape != (n_channels, 4):
+            raise ValueError(f"Base detector correction does not have {n_channels} colour channels.")
     diagnostics = {}
 
-    offset = np.zeros((n_channels, 4))
+    offset = np.asarray(correction["offset"], dtype=float)
     if dark is not None:
         offset = np.median(np.asarray(dark, dtype=float), axis=(0, 1))
     correction["offset"] = offset.tolist()
 
-    gain = np.ones((n_channels, 4))
+    gain = np.asarray(correction["gain"], dtype=float)
     if flat is not None:
         response = np.median(_roi_view(np.asarray(flat, dtype=float), flat_roi), axis=(0, 1)) - offset
         if np.any(response <= 0):
@@ -168,9 +178,9 @@ def compute_detector_correction(
         diagnostics["gain_spread"] = (gain.max(axis=1) - gain.min(axis=1)).tolist()
     correction["gain"] = gain.tolist()
 
-    efficiency = np.ones(n_channels)
+    efficiency = np.asarray(correction["analyser_efficiency"], dtype=float)
     if linear_blank is not None:
-        partial = dict(correction)
+        partial = dict(correction, analyser_efficiency=np.ones(n_channels).tolist())
         corrected = apply_detector_correction(
             _roi_view(np.asarray(linear_blank, dtype=float), linear_blank_roi), partial
         )

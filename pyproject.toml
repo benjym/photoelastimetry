@@ -43,6 +43,7 @@ image-to-stress = "photoelastimetry.main:cli_image_to_stress"
 stress-to-image = "photoelastimetry.main:cli_stress_to_image"
 demosaic-raw = "photoelastimetry.main:cli_demosaic"
 calibrate-photoelastimetry = "photoelastimetry.main:cli_calibrate"
+characterise-optics = "photoelastimetry.main:cli_characterise_optics"
 
 [build-system]
 requires = ["setuptools", "wheel"]

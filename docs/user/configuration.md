@@ -21,7 +21,8 @@ This is the canonical reference for CLI JSON5 parameters.
 - If `calibration_file` is set:
   - missing `C`, `S_i_hat`, `wavelengths` are filled from the profile
   - its detector correction (dark offset, per-angle gain, analyser efficiency) is applied
-- If any of `dark_field`, `flat_field`, `linear_blank` is set directly, the detector correction is built from those instead of the profile
+- Detector correction starts from `optics_file`, else `calibration_file`. Each of `dark_field`, `flat_field`, `linear_blank` set directly replaces only its own part (offset, gains, analyser efficiency)
+- `S_i_hat` precedence: measured in `blank_roi` > explicit `S_i_hat` > `optics_file` > `calibration_file`
 - If `blank_roi` is set, `S_i_hat` is replaced by the per-channel state measured in that ROI (see [reference images](workflows/reference-images.md))
 - For output path precedence:
   - if `output_filename` exists in JSON, it takes precedence over CLI `--output`
@@ -49,7 +50,8 @@ Common optional keys:
 - `output_filename`
 - `crop`: `[x1, x2, y1, y2]`
 - `binning`
-- `dark_field`: dark reference stack path (or list, averaged)
+- `optics_file`: optics profile from `characterise-optics` (detector correction, measured `S_i_hat`)
+- `dark_field`: dark reference stack path (or list, averaged); replaces only the offset of the optics/calibration correction
 - `flat_field`: unpolarised-illumination stack path (or list) for per-angle gain; `flat_roi` optional
 - `linear_blank`: linearly polarised blank (polariser in, quarter-wave plate out) for analyser efficiency; `linear_blank_roi` optional
 - `blank_roi`: `[x1, x2, y1, y2]` particle-free ROI, before `crop` or `binning`, used to measure the incoming source state per channel
@@ -152,6 +154,7 @@ For `brazilian_disk`, `center_px` is `[cx, cy]` in image pixel coordinates.
 
 Common optional keys:
 
+- `optics_file` (detector correction and measured `S_i_hat`; `fit.S_i_hat` then becomes optional)
 - `dark_frame_file`, `flat_frame_file` (+ `flat_roi`), `linear_blank_frame_file` (+ `linear_blank_roi`), `source_blank_frame_file` (+ `source_blank_roi`); each file key accepts a path or a list of paths to average. `blank_frame_file` is no longer accepted; see [reference images](workflows/reference-images.md)
 - `fit.max_points`, `fit.seed`, `fit.loss`, `fit.f_scale`, `fit.max_nfev`
 - `fit.initial_C`, `fit.prior_weight`, `fit.c_relative_bounds`
@@ -178,3 +181,13 @@ Load step input notes:
 - positional: `json_filename`
 - `--interactive` (launch click-based geometry wizard)
 - `--save-config <path>` (write updated config after interactive geometry selection)
+
+## characterise-optics Keys
+
+- positional: `json_filename`
+- `dark_frame_file`, `flat_frame_file` (+ `flat_roi`), `linear_blank_frame_file` (+ `linear_blank_roi`), `source_blank_frame_file` (+ `source_blank_roi`): each a path or list of paths (averaged); at least one is required
+- `S_i_hat`: nominal source state (sign of S3 sets handedness); required with a source blank
+- `output_profile` (default `optics_profile.json`), `output_report` (default `<profile stem>_report.md`)
+- `provenance`: free-form dict copied into the profile (camera settings, notes)
+
+See the [new camera or light guide](guides/new-setup.md).

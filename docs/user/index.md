@@ -2,6 +2,11 @@
 
 This area is organized by tasks, not by module internals.
 
+## Lab Guides
+
+- [Setting up a new camera or light source](guides/new-setup.md): reference images, `characterise-optics`, material calibration
+- [Running an experiment](guides/per-experiment.md): per-session dark and source blank, `image-to-stress` config, sanity checks
+
 ## Workflow Chooser
 
 - Start from raw camera `.raw` frames:

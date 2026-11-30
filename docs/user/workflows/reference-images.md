@@ -1,5 +1,9 @@
 # Reference images: dark, flat and blanks
 
+This page explains what each reference image corrects and why. For step-by-step
+lab procedures, see the guides for [a new camera or light](../guides/new-setup.md)
+and for [each experiment](../guides/per-experiment.md).
+
 Raw polarisation-camera intensities combine three things that need different
 corrections. Each comes from its own reference image.
 
@@ -73,13 +77,22 @@ blank and the nominal `S_i_hat` differ.
 }
 ```
 
-If none of `dark_field`, `flat_field` or `linear_blank` is given, the detector
-correction from `calibration_file` is used. ROIs are `[x1, x2, y1, y2]` in the
-loaded image, before `crop` and `binning`.
+The detector correction starts from `optics_file` (or else `calibration_file`).
+Each direct reference replaces only its own part: `dark_field` the offset,
+`flat_field` the gains, `linear_blank` the analyser efficiency. ROIs are
+`[x1, x2, y1, y2]` in the loaded image, before `crop` and `binning`.
+
+## Optics profile
+
+`characterise-optics optics.json5` takes the calibration-style keys below
+(plus nominal `S_i_hat` and `output_profile`). It writes an optics profile
+(detector correction, plus measured `S_i_hat` if a source blank is given) and a
+report with checks. Use it as `optics_file` in both `image-to-stress` and
+calibration configs.
 
 ## Calibration keys
 
-`dark_frame_file`, `flat_frame_file` (+ `flat_roi`), `linear_blank_frame_file`
+`optics_file`, or `dark_frame_file`, `flat_frame_file` (+ `flat_roi`), `linear_blank_frame_file`
 (+ `linear_blank_roi`), and `source_blank_frame_file` (+ `source_blank_roi`).
 The no-load calibration image works well as the source blank, using an ROI
 outside the disk. The measured per-colour `S_i_hat` and the detector correction

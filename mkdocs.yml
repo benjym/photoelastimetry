@@ -73,6 +73,9 @@ nav:
       - Overview: user/index.md
       - Installation: user/installation.md
       - Quickstart: user/quickstart.md
+      - Guides:
+          - New camera or light: user/guides/new-setup.md
+          - Each experiment: user/guides/per-experiment.md
       - Workflows:
           - image-to-stress: user/workflows/image-to-stress.md
           - image-to-retardation: user/workflows/image-to-retardation.md
