@@ -10,6 +10,7 @@ from photoelastimetry.image import (
     simulate_four_step_polarimetry,
 )
 from photoelastimetry.plotting import virino
+from photoelastimetry.seeding import source_stokes_per_channel
 
 virino_cmap = virino()
 
@@ -107,11 +108,13 @@ def generate_synthetic_brazil_test(
     # Use incoming light fully S1 polarized (standard setup)
     # S_i_hat = np.array([0.0, 0.0, 1.0])
     nu = 1.0  # Solid sample
+    # One shared source state, or one per wavelength (e.g. measured from a source blank)
+    S_i_channels = source_stokes_per_channel(S_i_hat, len(wavelengths))
 
     for i, lambda_light in tqdm(enumerate(wavelengths)):
         # Generate four-step polarimetry images using Mueller matrix approach
         I0_pol, I45_pol, I90_pol, I135_pol = simulate_four_step_polarimetry(
-            sigma_xx, sigma_yy, tau_xy, C[i], nu, thickness, lambda_light, S_i_hat
+            sigma_xx, sigma_yy, tau_xy, C[i], nu, thickness, lambda_light, S_i_channels[i]
         )
 
         synthetic_images[:, :, i, 0] = I0_pol

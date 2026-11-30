@@ -79,6 +79,7 @@ nav:
           - stress-to-image: user/workflows/stress-to-image.md
           - demosaic-raw: user/workflows/demosaic-raw.md
           - calibrate-photoelastimetry: user/workflows/calibration.md
+          - reference images: user/workflows/reference-images.md
       - Configuration Reference: user/configuration.md
       - Python API Workflow: user/python-api.md
       - Troubleshooting: user/troubleshooting.md

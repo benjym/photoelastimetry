@@ -5,7 +5,8 @@
     // centre_px: [1220, 681], // Center of disk in pixel coordinates [cx, cy]
     // radius_px: 320, // Radius of disk in pixels
     crop : [900, 1540, 361, 1001], // [x0, x1, y0, y1] defining a rectangular crop region around the disk
-    blank_roi: [430, 530, 680, 810], // [x0, x1, y0, y1] defining a rectangular region of interest for estimating the blank field
+    blank_roi: [430, 530, 680, 810], // [x0, x1, y0, y1] particle-free region; the incoming source state per channel is measured here
+    // flat_field : "...", // unpolarised flat (source polariser and QWP removed) for per-angle gain
     wavelengths : [650, 550, 450], // R, G, B wavelengths (nm)
     C : [
         4.883208710592795e-10,

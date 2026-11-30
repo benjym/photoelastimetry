@@ -6,8 +6,9 @@ This is the canonical reference for CLI JSON5 parameters.
 
 - Wavelengths accept meters or nanometers:
   - values `> 1e-6` are interpreted as nanometers and converted to meters
-- `S_i_hat` can have length 2 or 3:
+- `S_i_hat` can have length 2 or 3, or one row per wavelength channel:
   - `[S1_hat, S2_hat]` or `[S1_hat, S2_hat, S3_hat]`
+  - `[[S1, S2, S3], [S1, S2, S3], [S1, S2, S3]]` (e.g. measured from a source blank)
 - Stress map default order is `[sigma_xx, sigma_yy, sigma_xy]`
 - Loaded polarimetric stacks use canonical analyzer order `[0, 45, 90, 135]` even when the camera raw/TIFF layout stores another physical order.
 - Pixel coordinates use image order (`x` rightward, row index downward). Brazilian disk calibration converts row coordinates to physical `Y` upward internally.
@@ -19,8 +20,9 @@ This is the canonical reference for CLI JSON5 parameters.
 - Input source: either `folderName` or `input_filename` is required
 - If `calibration_file` is set:
   - missing `C`, `S_i_hat`, `wavelengths` are filled from the profile
-  - blank correction is applied
-- If `blank_roi` and `dark_field` are set directly, that direct blank/dark correction is applied instead of any calibration profile blank correction
+  - its detector correction (dark offset, per-angle gain, analyser efficiency) is applied
+- If any of `dark_field`, `flat_field`, `linear_blank` is set directly, the detector correction is built from those instead of the profile
+- If `blank_roi` is set, `S_i_hat` is replaced by the per-channel state measured in that ROI (see [reference images](workflows/reference-images.md))
 - For output path precedence:
   - if `output_filename` exists in JSON, it takes precedence over CLI `--output`
 
@@ -47,8 +49,11 @@ Common optional keys:
 - `output_filename`
 - `crop`: `[x1, x2, y1, y2]`
 - `binning`
-- `blank_roi`: `[x1, x2, y1, y2]` blank-response ROI in the loaded input image, before `crop` or `binning`
-- `dark_field`: path to a matching dark reference stack; must be provided with `blank_roi`
+- `dark_field`: dark reference stack path (or list, averaged)
+- `flat_field`: unpolarised-illumination stack path (or list) for per-angle gain; `flat_roi` optional
+- `linear_blank`: linearly polarised blank (polariser in, quarter-wave plate out) for analyser efficiency; `linear_blank_roi` optional
+- `blank_roi`: `[x1, x2, y1, y2]` particle-free ROI, before `crop` or `binning`, used to measure the incoming source state per channel
+- `source_blank`: separate polarised blank to measure in `blank_roi` (defaults to the input image)
 - `debug`
 
 Seeding keys:
@@ -147,17 +152,19 @@ For `brazilian_disk`, `center_px` is `[cx, cy]` in image pixel coordinates.
 
 Common optional keys:
 
-- `dark_frame_file` + `blank_frame_file` (both or neither)
+- `dark_frame_file`, `flat_frame_file` (+ `flat_roi`), `linear_blank_frame_file` (+ `linear_blank_roi`), `source_blank_frame_file` (+ `source_blank_roi`); each file key accepts a path or a list of paths to average. `blank_frame_file` is no longer accepted; see [reference images](workflows/reference-images.md)
 - `fit.max_points`, `fit.seed`, `fit.loss`, `fit.f_scale`, `fit.max_nfev`
 - `fit.initial_C`, `fit.prior_weight`, `fit.c_relative_bounds`
 - `output_profile`, `output_report`, `output_diagnostics`
 
 Required fit key:
 
-- `fit.S_i_hat` as an explicit 3-component fixed source state `[S1_hat, S2_hat, S3_hat]`
+- `fit.S_i_hat` as an explicit 3-component fixed source state `[S1_hat, S2_hat, S3_hat]` (or one row per channel)
 
 `fit.S_i_hat` is treated as a fixed source state during calibration; the
 optimiser only fits `C`. Calibration does not provide a default `S_i_hat`.
+When `source_blank_frame_file` is given, the per-channel state measured from it
+is used instead, and `fit.S_i_hat` only sets the handedness.
 
 Load step input notes:
 

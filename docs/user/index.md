@@ -13,6 +13,7 @@ This area is organized by tasks, not by module internals.
   - [stress-to-image workflow](workflows/stress-to-image.md)
 - Need material/optics calibration first:
   - [calibration workflow](workflows/calibration.md)
+  - [reference images (dark, flat, blanks)](workflows/reference-images.md)
 
 ## Core Pages
 

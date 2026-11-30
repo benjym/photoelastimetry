@@ -75,12 +75,16 @@
 
 ### Error: image stack shape mismatch
 
-- Every calibration frame (all load steps, dark, blank) must have identical shape `[H, W, n_wavelengths, 4]`.
+- Every calibration frame (all load steps, dark, flat, blanks) must have identical shape `[H, W, n_wavelengths, 4]`.
 - If using raw load-step frames, they are first demosaiced to `[H, W, 3, 4]`; all steps must match after this conversion.
 
-### Error: incomplete dark/blank settings
+### Error: `blank_frame_file has been split`
 
-- Provide both `dark_frame_file` and `blank_frame_file`, or neither.
+- The old polarised-blank flat field divided out the source polarisation. Use `flat_frame_file` for an unpolarised flat and `source_blank_frame_file` for the polarised blank. See [reference images](workflows/reference-images.md).
+
+### Warning: legacy polarised-blank flat field in profile
+
+- Profiles from older versions still load, but re-run calibration with the split reference frames.
 
 ### Raw calibration input errors
 

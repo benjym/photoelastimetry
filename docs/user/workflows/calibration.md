@@ -1,6 +1,6 @@
 # Workflow: calibrate-photoelastimetry
 
-Fit calibration profile values (`C`, `S_i_hat`, blank correction) from known-load image data.
+Fit calibration profile values (`C`, `S_i_hat`, detector correction) from known-load image data. See [reference images](reference-images.md) for which dark/flat/blank frames to capture.
 
 ## Prerequisites
 
@@ -38,8 +38,12 @@ Fit calibration profile values (`C`, `S_i_hat`, blank correction) from known-loa
     {load: 300.0, image_file: "calib/load_300.npy"},
     {load: 450.0, image_file: "calib/load_450.npy"}
   ],
-  dark_frame_file: "calib/dark.npy",
-  blank_frame_file: "calib/blank.npy",
+  dark_frame_file: ["calib/dark_0.npy", "calib/dark_1.npy"],
+  flat_frame_file: "calib/flat_unpolarised.npy",
+  linear_blank_frame_file: "calib/blank_linear.npy",
+  source_blank_frame_file: "calib/load_000.npy",
+  source_blank_roi: [10, 60, 10, 60],
+  fit: {S_i_hat: [0, 0, 1]},
   output_profile: "calib/profile.json5",
   output_report: "calib/report.md",
   output_diagnostics: "calib/diagnostics.npz"
@@ -87,7 +91,7 @@ In interactive mode:
 }
 ```
 
-`image-to-stress` fills missing `C`, `S_i_hat`, and `wavelengths` from the profile and applies blank correction automatically.
+`image-to-stress` fills missing `C`, `S_i_hat`, and `wavelengths` from the profile and applies its detector correction automatically. A per-channel `S_i_hat` measured from the source blank is used as-is.
 
 ## Common Failure Modes
 
@@ -95,8 +99,8 @@ In interactive mode:
   - add enough load steps
 - `at least one no-load` / `at least three non-zero` errors:
   - rebalance load list
-- `Provide both dark_frame_file and blank_frame_file, or neither`:
-  - specify both or remove both
+- `blank_frame_file has been split`:
+  - use `flat_frame_file` for an unpolarised flat and `source_blank_frame_file` for the polarised blank
 - Shape mismatch across calibration images:
   - make all load-step images exactly the same post-load shape
   - for raw inputs, ensure all captures share dimensions and pixel format
@@ -114,4 +118,4 @@ In interactive mode:
 5. If residuals are structured:
    - revisit geometry clicks
    - verify load magnitudes and thickness units
-   - include dark/blank correction frames if available
+   - include dark, flat and source-blank reference frames if available

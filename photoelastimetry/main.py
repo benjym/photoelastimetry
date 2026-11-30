@@ -11,6 +11,7 @@ import photoelastimetry.calibrate
 import photoelastimetry.io
 import photoelastimetry.optimise
 import photoelastimetry.plotting
+import photoelastimetry.reference
 import photoelastimetry.seeding
 from photoelastimetry.image import compute_retardance, simulate_four_step_polarimetry
 
@@ -31,33 +32,73 @@ def _load_array(path):
     return data
 
 
-def _apply_direct_blank_dark_correction(data, params):
-    has_blank_roi = "blank_roi" in params
-    has_dark_field = "dark_field" in params
+_DIRECT_DETECTOR_KEYS = ("dark_field", "flat_field", "linear_blank")
 
-    if not has_blank_roi and not has_dark_field:
-        return data
 
-    if not has_blank_roi or not has_dark_field:
-        raise ValueError("Direct blank correction requires both 'blank_roi' and 'dark_field'.")
+def _apply_reference_corrections(data, params):
+    """
+    Apply detector correction and, if requested, measure the incoming source state.
 
+    Detector correction comes from direct reference keys (``dark_field``, ``flat_field``,
+    ``linear_blank``) when any is given, otherwise from the calibration profile.
+    When ``blank_roi`` is set, ``S_i_hat`` is replaced by the per-channel state measured
+    in that ROI of ``source_blank`` (or of the input image itself), using the configured
+    ``S_i_hat`` only for handedness.
+
+    Returns
+    -------
+    data : ndarray
+        Corrected image stack.
+    S_i_hat : ndarray or None
+        Measured per-channel source state, or None when not measured.
+    """
     if np.asarray(data).ndim != 4:
         raise ValueError(
-            f"Direct blank correction expects image data with shape [H, W, C, 4], got {data.shape}."
+            f"Reference corrections expect image data with shape [H, W, C, 4], got {data.shape}."
         )
 
-    x1, x2, y1, y2 = [int(value) for value in params["blank_roi"]]
-    height, width = data.shape[:2]
-    if x1 < 0 or y1 < 0 or x2 > width or y2 > height or x1 >= x2 or y1 >= y2:
-        raise ValueError(
-            "blank_roi must be [x1, x2, y1, y2] within the input image bounds. "
-            f"Got {params['blank_roi']} for image shape {data.shape}."
+    n_channels = data.shape[2]
+    profile = params.get("_calibration_profile")
+    if any(key in params for key in _DIRECT_DETECTOR_KEYS):
+        refs = {
+            key: photoelastimetry.reference.load_reference(params[key]) if key in params else None
+            for key in _DIRECT_DETECTOR_KEYS
+        }
+        correction = photoelastimetry.reference.compute_detector_correction(
+            n_channels,
+            dark=refs["dark_field"],
+            flat=refs["flat_field"],
+            linear_blank=refs["linear_blank"],
+            flat_roi=params.get("flat_roi"),
+            linear_blank_roi=params.get("linear_blank_roi"),
         )
+    elif profile is not None:
+        correction = profile["detector_correction"]
+    else:
+        correction = None
 
-    dark_field = _load_array(params["dark_field"])
-    blank_frame = data[y1:y2, x1:x2, :, :]
-    blank_correction = photoelastimetry.calibrate.compute_blank_correction(dark_field, blank_frame)
-    return photoelastimetry.calibrate.apply_blank_correction(data, blank_correction)
+    corrected = photoelastimetry.reference.apply_detector_correction(data, correction)
+
+    S_i_hat = None
+    if "blank_roi" in params:
+        if "S_i_hat" not in params:
+            raise ValueError(
+                "blank_roi needs a nominal S_i_hat (e.g. [0, 0, 1]) to fix the source handedness."
+            )
+        blank = (
+            photoelastimetry.reference.load_reference(params["source_blank"])
+            if "source_blank" in params
+            else data
+        )
+        S_i_hat, diagnostics = photoelastimetry.reference.measure_source_stokes(
+            blank, correction, nominal_S_i_hat=params["S_i_hat"], roi=params["blank_roi"]
+        )
+        print(f"Measured incoming source state per channel (S1, S2, S3): {np.round(S_i_hat, 4).tolist()}")
+        print(f"  ellipticity (deg): {np.round(diagnostics['ellipticity_deg'], 2).tolist()}")
+    elif "source_blank" in params:
+        raise ValueError("source_blank requires blank_roi to select the particle-free region.")
+
+    return corrected, S_i_hat
 
 
 def _merge_params_with_calibration(params, fallback_params=None):
@@ -117,15 +158,21 @@ def image_to_stress(params, output_filename=None):
     Args:
         params (dict): Configuration dictionary containing:
             - input_filename (str, optional): Path to input image file. If None, raw images are loaded from folderName.
-            - dark_field (str, optional): Path to dark reference stack for direct blank correction.
-            - blank_roi (list, optional): ROI [x1, x2, y1, y2] used as blank response in input image.
+            - dark_field (str or list, optional): Dark reference stack(s); median is the offset.
+            - flat_field (str or list, optional): Unpolarised-illumination stack(s) for per-angle gain.
+            - linear_blank (str or list, optional): Linearly polarised blank(s) for analyser efficiency.
+            - blank_roi (list, optional): ROI [x1, x2, y1, y2] of a particle-free region used to
+              measure the incoming source state per channel (replaces S_i_hat; S_i_hat sets handedness).
+            - source_blank (str or list, optional): Separate polarised blank to measure in blank_roi
+              instead of the input image.
             - folderName (str): Path to folder containing raw photoelastic images
             - crop (list, optional): Crop region as [x1, x2, y1, y2]
             - debug (bool): If True, display all channels for debugging
             - C (float): Stress-optic coefficient in 1/Pa
             - thickness (float): Sample thickness in meters
             - wavelengths (list): List of wavelengths in nanometers
-            - S_i_hat (list): Incoming normalised Stokes vector [S1_hat, S2_hat, S3_hat]
+            - S_i_hat (list): Incoming normalised Stokes vector [S1_hat, S2_hat, S3_hat], or one
+              row per channel
             - seeding (dict, optional): Seeding controls (`enabled`, `n_max`, `sigma_max`)
             - top-level optimise options (optional): `knot_spacing`, `spline_degree`,
               `boundary_mask_file`, `boundary_values_files`, `boundary_weight`,
@@ -154,11 +201,10 @@ def image_to_stress(params, output_filename=None):
     else:
         raise ValueError("Either 'folderName' or 'input_filename' must be specified in params.")
 
-    profile = params.get("_calibration_profile")
-    if "blank_roi" in params or "dark_field" in params:
-        data = _apply_direct_blank_dark_correction(data, params)
-    elif profile is not None:
-        data = photoelastimetry.calibrate.apply_blank_correction(data, profile["blank_correction"])
+    data, measured_S_i_hat = _apply_reference_corrections(data, params)
+    if measured_S_i_hat is not None:
+        params = dict(params)
+        params["S_i_hat"] = measured_S_i_hat
 
     if params.get("crop") is not None:
         data = data[
@@ -210,11 +256,8 @@ def image_to_stress(params, output_filename=None):
             dtype=float,
         )  # Stress-optic coefficients in 1/Pa
 
-    # Get incoming polarisation state from config
-    S_I_HAT = np.array(params["S_i_hat"])
-    # Ensure it's 3 elements for consistency
-    if len(S_I_HAT) == 2:
-        S_I_HAT = np.append(S_I_HAT, 0.0)  # Add S3_hat = 0 for backward compatibility
+    # Incoming polarisation state: one state, or one row per channel
+    S_I_HAT = photoelastimetry.seeding.source_stokes_per_channel(params["S_i_hat"], len(WAVELENGTHS))
 
     if "solver" in params:
         raise ValueError(
@@ -427,17 +470,15 @@ def stress_to_image(params):
     thickness = float(thickness)
 
     nu = float(get_param("nu", default=1.0))
-    S_i_hat = np.asarray(get_param("S_i_hat", default=[1.0, 0.0, 0.0]), dtype=float)
-    if len(S_i_hat) == 2:
-        S_i_hat = np.append(S_i_hat, 0.0)
-    elif len(S_i_hat) != 3:
-        raise ValueError(f"S_i_hat must have length 2 or 3, got {len(S_i_hat)}.")
+    S_i_hat = photoelastimetry.seeding.source_stokes_per_channel(
+        get_param("S_i_hat", default=[1.0, 0.0, 0.0]), len(wavelengths)
+    )
 
     H, W = sigma_xx.shape
     synthetic_images = np.zeros((H, W, len(wavelengths), 4), dtype=np.float32)
     for i, (wl, C_val) in enumerate(zip(wavelengths, C_values)):
         I0, I45, I90, I135 = simulate_four_step_polarimetry(
-            sigma_xx, sigma_yy, sigma_xy, C_val, nu, thickness, wl, S_i_hat
+            sigma_xx, sigma_yy, sigma_xy, C_val, nu, thickness, wl, S_i_hat[i]
         )
         synthetic_images[:, :, i, 0] = I0
         synthetic_images[:, :, i, 1] = I45
