@@ -17,7 +17,9 @@
     {load: 65.51, image_file: "/Volumes/PRJ-PSM/eCaptureProData/2026_03_11/2026_03_11_15_33_05_674_65.51/02002060_diskSaving1/"}
   ],
 //   dark_frame_file: "calib/dark.npy",
-//   blank_frame_file: "calib/blank.npy",
+//   flat_frame_file: "calib/flat_unpolarised.npy",
+//   source_blank_frame_file: "calib/blank_bath.npy",
+//   source_blank_roi: [0, 100, 0, 100],
   output_profile: "calib/profile.json5",
   output_report: "calib/report.md",
   output_diagnostics: "calib/diagnostics.npz"

@@ -2,8 +2,13 @@
 Calibration workflows for photoelastimetry experiments.
 
 This module fits per-wavelength stress-optic coefficients (C) for an explicit
-fixed incoming polarisation state (S_i_hat), and optional detector blank
-correction from a multi-load calibration sequence.
+incoming polarisation state (S_i_hat) from a multi-load calibration sequence.
+
+Detector corrections (dark offset, per-angle gain from an unpolarised flat, and
+analyser efficiency from a linear blank) are applied to raw intensities. The
+incoming polarisation state is either the nominal ``fit.S_i_hat`` or, when a
+polarised source blank is given, measured per colour from that blank. See
+:mod:`photoelastimetry.reference`.
 
 Supported calibration methods:
 - ``brazilian_disk``: diametrically-loaded disk with analytical stress field.
@@ -28,7 +33,21 @@ from photoelastimetry.image import (
     predict_stokes,
     simulate_four_step_polarimetry,
 )
-from photoelastimetry.seeding import invert_wrapped_retardance
+from photoelastimetry.reference import (
+    apply_detector_correction,
+    compute_detector_correction,
+    load_reference,
+    measure_source_stokes,
+)
+from photoelastimetry.seeding import (
+    _general_retardance_candidates,
+    _is_ideal_shared_source,
+    invert_wrapped_retardance,
+    source_stokes_per_channel,
+)
+
+# Backwards-compatible name: applies both the new detector correction and legacy blank corrections.
+apply_blank_correction = apply_detector_correction
 
 
 def _normalise_wavelengths(wavelengths):
@@ -41,15 +60,6 @@ def _normalise_wavelengths(wavelengths):
     return wl
 
 
-def _identity_blank_correction(n_wavelengths):
-    """Return identity blank correction coefficients."""
-    return {
-        "offset": np.zeros((n_wavelengths, 4), dtype=float).tolist(),
-        "scale": np.ones((n_wavelengths, 4), dtype=float).tolist(),
-        "mode": "identity",
-    }
-
-
 def _safe_relative_path(path, base_dir):
     """Convert path to relative form when possible."""
     if path is None:
@@ -58,6 +68,13 @@ def _safe_relative_path(path, base_dir):
         return os.path.relpath(path, start=base_dir)
     except ValueError:
         return path
+
+
+def _relative_reference_paths(paths, base_dir):
+    """Relative form of one reference path or a list of them."""
+    if paths is None or isinstance(paths, (str, bytes)):
+        return _safe_relative_path(paths, base_dir)
+    return [_safe_relative_path(p, base_dir) for p in paths]
 
 
 def _as_float_array(value, expected_length=None, name="value"):
@@ -99,7 +116,6 @@ def load_calibration_profile(profile_file):
         "wavelengths",
         "C",
         "S_i_hat",
-        "blank_correction",
         "fit_metrics",
         "provenance",
     }
@@ -118,119 +134,44 @@ def load_calibration_profile(profile_file):
     C = _as_float_array(profile["C"], expected_length=wavelengths.size, name="C")
 
     S_i_hat = np.asarray(profile["S_i_hat"], dtype=float)
-    if S_i_hat.size == 2:
-        S_i_hat = np.append(S_i_hat, 0.0)
-    if S_i_hat.size != 3:
-        raise ValueError(f"S_i_hat must have length 2 or 3, got {S_i_hat.size}.")
+    if S_i_hat.ndim == 1:
+        if S_i_hat.size == 2:
+            S_i_hat = np.append(S_i_hat, 0.0)
+        if S_i_hat.size != 3:
+            raise ValueError(f"S_i_hat must have length 2 or 3, got {S_i_hat.size}.")
+    elif S_i_hat.shape != (wavelengths.size, 3):
+        raise ValueError(f"Per-channel S_i_hat must have shape ({wavelengths.size}, 3), got {S_i_hat.shape}.")
 
-    blank = profile["blank_correction"]
-    if "offset" not in blank or "scale" not in blank:
-        raise ValueError("blank_correction must contain 'offset' and 'scale'.")
+    if "detector_correction" in profile:
+        correction = profile["detector_correction"]
+        keys = ("offset", "gain")
+    elif "blank_correction" in profile:
+        correction = profile["blank_correction"]
+        keys = ("offset", "scale")
+        if correction.get("mode") == "dark_blank_scalar":
+            warnings.warn(
+                "Calibration profile uses the legacy polarised-blank flat field, which divides out the "
+                "incoming polarisation. Re-run calibration with flat_frame_file / source_blank_frame_file.",
+                stacklevel=2,
+            )
+    else:
+        raise ValueError("Calibration profile missing required key 'detector_correction'.")
 
-    offset = np.asarray(blank["offset"], dtype=float)
-    scale = np.asarray(blank["scale"], dtype=float)
-    if offset.shape != (wavelengths.size, 4) or scale.shape != (wavelengths.size, 4):
-        raise ValueError(
-            "blank_correction offset/scale must have shape "
-            f"({wavelengths.size}, 4); got {offset.shape} and {scale.shape}."
-        )
+    for key in keys:
+        if key not in correction:
+            raise ValueError(f"Detector correction must contain '{key}'.")
+        arr = np.asarray(correction[key], dtype=float)
+        if arr.shape != (wavelengths.size, 4):
+            raise ValueError(
+                f"Detector correction {key} must have shape ({wavelengths.size}, 4); got {arr.shape}."
+            )
 
     validated = dict(profile)
     validated["wavelengths"] = wavelengths.tolist()
     validated["C"] = C.tolist()
     validated["S_i_hat"] = S_i_hat.tolist()
+    validated["detector_correction"] = correction
     return validated
-
-
-def compute_blank_correction(dark_frame, blank_frame, eps=1e-6):
-    """
-    Compute per-channel/per-angle scalar blank correction coefficients.
-
-    Parameters
-    ----------
-    dark_frame : ndarray
-        Dark reference image stack [H, W, C, 4].
-    blank_frame : ndarray
-        Blank reference image stack [H, W, C, 4].
-    eps : float
-        Minimum denominator for stability.
-
-    Returns
-    -------
-    dict
-        Dictionary with `offset` and `scale` arrays, each shape [C, 4].
-    """
-    dark = np.asarray(dark_frame, dtype=float)
-    blank = np.asarray(blank_frame, dtype=float)
-
-    if dark.ndim != 4 or blank.ndim != 4 or dark.shape[-1] != 4 or blank.shape[-1] != 4:
-        raise ValueError(
-            "Blank correction frames must have shape [H, W, C, 4], " f"got {dark.shape} and {blank.shape}."
-        )
-    if dark.shape[2:] != blank.shape[2:]:
-        raise ValueError(
-            "Dark and blank frame colour/polariser dimensions must match. "
-            f"Got {dark.shape} and {blank.shape}."
-        )
-
-    offset = np.median(dark, axis=(0, 1))
-    denom = np.median(blank, axis=(0, 1)) - offset
-
-    if np.any(denom <= eps):
-        raise ValueError("Blank correction denominator is non-positive for at least one channel/polariser.")
-
-    scale = 1.0 / denom
-    return {
-        "offset": offset.tolist(),
-        "scale": scale.tolist(),
-        "mode": "dark_blank_scalar",
-        "eps": float(eps),
-    }
-
-
-def apply_blank_correction(data, blank_correction):
-    """
-    Apply per-channel/per-angle blank correction to an image stack.
-
-    Parameters
-    ----------
-    data : ndarray
-        Image data [H, W, C, 4].
-    blank_correction : dict
-        Blank correction dictionary containing `offset` and `scale`.
-
-    Returns
-    -------
-    ndarray
-        Corrected image stack with same shape as input.
-    """
-    arr = np.asarray(data, dtype=float)
-    if arr.ndim != 4 or arr.shape[-1] != 4:
-        raise ValueError(f"Image data must have shape [H, W, C, 4], got {arr.shape}.")
-
-    if blank_correction is None:
-        return arr
-
-    if "offset" not in blank_correction or "scale" not in blank_correction:
-        raise ValueError("blank_correction must contain 'offset' and 'scale'.")
-
-    offset = np.asarray(blank_correction["offset"], dtype=float)
-    scale = np.asarray(blank_correction["scale"], dtype=float)
-
-    if offset.ndim != 2 or scale.ndim != 2 or offset.shape[1] != 4 or scale.shape[1] != 4:
-        raise ValueError(
-            "blank_correction offset/scale must each have shape [n_wavelengths, 4]. "
-            f"Got {offset.shape} and {scale.shape}."
-        )
-
-    if offset.shape[0] != arr.shape[2] or scale.shape[0] != arr.shape[2]:
-        raise ValueError(
-            "blank_correction wavelength count must match data channels. "
-            f"Got correction {offset.shape[0]} and data {arr.shape[2]}."
-        )
-
-    corrected = (arr - offset[np.newaxis, np.newaxis, :, :]) * scale[np.newaxis, np.newaxis, :, :]
-    return corrected
 
 
 def validate_calibration_config(config):
@@ -376,13 +317,32 @@ def validate_calibration_config(config):
     fit_cfg = dict(config.get("fit", {}))
     if "initial_S_i_hat" in fit_cfg:
         raise ValueError("fit.initial_S_i_hat is no longer supported; use fit.S_i_hat.")
+    optics_profile = None
+    if config.get("optics_file") is not None:
+        optics_profile = load_optics_profile(config["optics_file"])
     if "S_i_hat" not in fit_cfg:
-        raise ValueError(
-            "Calibration config must include fit.S_i_hat as a 3-component array " "[S1_hat, S2_hat, S3_hat]."
-        )
+        optics_source = None if optics_profile is None else optics_profile.get("S_i_hat")
+        if optics_source is None:
+            raise ValueError(
+                "Calibration config must include fit.S_i_hat as a 3-component array "
+                "[S1_hat, S2_hat, S3_hat] (or an optics_file with a measured S_i_hat)."
+            )
+        # Measured state doubles as the nominal state (its S3 sign gives the handedness).
+        fit_cfg["S_i_hat"] = optics_source
     fit_s_i_hat = np.asarray(fit_cfg["S_i_hat"], dtype=float)
-    if fit_s_i_hat.shape != (3,):
-        raise ValueError(f"fit.S_i_hat must have shape (3,), got {fit_s_i_hat.shape}.")
+    if fit_s_i_hat.shape not in {(3,), (wavelengths.size, 3)}:
+        raise ValueError(
+            f"fit.S_i_hat must have shape (3,) or ({wavelengths.size}, 3), got {fit_s_i_hat.shape}."
+        )
+
+    if "blank_frame_file" in config:
+        raise ValueError(
+            "blank_frame_file has been split: use flat_frame_file for an unpolarised flat (per-angle gain) "
+            "and source_blank_frame_file for a fully polarised blank (measures S_i_hat). "
+            "Optionally add linear_blank_frame_file (polariser in, quarter-wave plate out)."
+        )
+    if config.get("source_blank_roi") is not None and config.get("source_blank_frame_file") is None:
+        raise ValueError("source_blank_roi requires source_blank_frame_file.")
 
     fit_cfg.setdefault("max_points", 6000)
     fit_cfg.setdefault("loss", "soft_l1")
@@ -404,8 +364,15 @@ def validate_calibration_config(config):
         "geometry": geometry_validated,
         "load_steps": normalised_steps,
         "load_zero_tolerance": load_zero_tolerance,
+        "optics_profile": optics_profile,
+        "optics_file": config.get("optics_file"),
         "dark_frame_file": config.get("dark_frame_file"),
-        "blank_frame_file": config.get("blank_frame_file"),
+        "flat_frame_file": config.get("flat_frame_file"),
+        "flat_roi": config.get("flat_roi"),
+        "linear_blank_frame_file": config.get("linear_blank_frame_file"),
+        "linear_blank_roi": config.get("linear_blank_roi"),
+        "source_blank_frame_file": config.get("source_blank_frame_file"),
+        "source_blank_roi": config.get("source_blank_roi"),
         "fit": fit_cfg,
         "output_profile": output_profile,
         "output_report": output_report,
@@ -779,19 +746,51 @@ def _build_dataset(config):
             f"Got image channels={n_channels}, wavelengths={config['wavelengths'].size}."
         )
 
-    dark_file = config["dark_frame_file"]
-    blank_file = config["blank_frame_file"]
-    if (dark_file is None) != (blank_file is None):
-        raise ValueError("Provide both dark_frame_file and blank_frame_file, or neither.")
+    def _reference(key):
+        paths = config.get(key)
+        if paths is None:
+            return None
+        return load_reference(paths, loader=_load_and_validate_image, expected_shape=expected_shape)
 
-    if dark_file is not None:
-        dark = _load_and_validate_image(dark_file, expected_shape=expected_shape)
-        blank = _load_and_validate_image(blank_file, expected_shape=expected_shape)
-        blank_correction = compute_blank_correction(dark, blank)
+    optics = config.get("optics_profile")
+    direct_detector = any(
+        config.get(key) is not None
+        for key in ("dark_frame_file", "flat_frame_file", "linear_blank_frame_file")
+    )
+    base = None if optics is None else optics["detector_correction"]
+    if base is not None and np.asarray(base["gain"]).shape[0] != n_channels:
+        raise ValueError("optics_file colour channel count does not match the calibration images.")
+    if base is not None and not direct_detector:
+        detector_correction = base
     else:
-        blank_correction = _identity_blank_correction(n_channels)
+        # Direct references replace only their own part of the optics correction.
+        detector_correction = compute_detector_correction(
+            n_channels,
+            dark=_reference("dark_frame_file"),
+            flat=_reference("flat_frame_file"),
+            linear_blank=_reference("linear_blank_frame_file"),
+            flat_roi=config.get("flat_roi"),
+            linear_blank_roi=config.get("linear_blank_roi"),
+            base=base,
+        )
 
-    corrected_images = [apply_blank_correction(image, blank_correction) for image in load_images]
+    source_blank = _reference("source_blank_frame_file")
+    if source_blank is None and optics is not None and "S_i_hat" in optics:
+        S_i_hat = np.asarray(optics["S_i_hat"], dtype=float)
+        source_diagnostics = dict(optics.get("source_measurement", {}), source="measured")
+    elif source_blank is not None:
+        S_i_hat, source_diagnostics = measure_source_stokes(
+            source_blank,
+            detector_correction,
+            nominal_S_i_hat=config["fit"]["S_i_hat"],
+            roi=config.get("source_blank_roi"),
+        )
+        source_diagnostics["source"] = "measured"
+    else:
+        S_i_hat = source_stokes_per_channel(config["fit"]["S_i_hat"], n_channels)
+        source_diagnostics = {"source": "nominal"}
+
+    corrected_images = [apply_detector_correction(image, detector_correction) for image in load_images]
 
     if config["method"] == "brazilian_disk":
         X, Y, model_mask, roi_mask = _build_disk_coordinates(H, W, config["geometry"])
@@ -854,7 +853,9 @@ def _build_dataset(config):
         "model_mask": model_mask,
         # Backward-compatible key retained for previous diagnostics consumers.
         "disk_mask": model_mask,
-        "blank_correction": blank_correction,
+        "detector_correction": detector_correction,
+        "S_i_hat": S_i_hat,
+        "source_diagnostics": source_diagnostics,
         "X": X,
         "Y": Y,
         "geometry": config["geometry"],
@@ -866,8 +867,10 @@ def _build_dataset(config):
 
 
 def _normalise_s_i_hat(s_i_hat):
-    """Project S_i_hat to the unit ball for physical consistency."""
-    s_i = np.asarray(s_i_hat, dtype=float)
+    """Project S_i_hat (one state, or one row per channel) to the unit ball."""
+    s_i = np.array(s_i_hat, dtype=float)
+    if s_i.ndim == 2:
+        return np.stack([_normalise_s_i_hat(row) for row in s_i])
     norm = np.linalg.norm(s_i)
     if norm < 1e-12:
         return np.array([1.0, 0.0, 0.0], dtype=float)
@@ -876,11 +879,18 @@ def _normalise_s_i_hat(s_i_hat):
     return s_i
 
 
-def _resolve_fixed_s_i_hat(fit_config):
-    """Resolve the fixed incoming Stokes state used during calibration."""
+def _resolve_fixed_s_i_hat(fit_config, dataset=None):
+    """
+    Resolve the fixed incoming Stokes state used during calibration.
+
+    A state measured from a source blank (stored on the dataset) takes precedence
+    over the nominal ``fit.S_i_hat``. Returns shape (3,) or (n_channels, 3).
+    """
+    if dataset is not None and dataset.get("source_diagnostics", {}).get("source") == "measured":
+        return _normalise_s_i_hat(dataset["S_i_hat"])
     s_i_hat = np.asarray(fit_config["S_i_hat"], dtype=float)
-    if s_i_hat.shape != (3,):
-        raise ValueError(f"fit.S_i_hat must have shape (3,), got {s_i_hat.shape}.")
+    if s_i_hat.ndim != 1 and s_i_hat.ndim != 2 or s_i_hat.shape[-1] != 3:
+        raise ValueError(f"fit.S_i_hat must have shape (3,) or (n_channels, 3), got {s_i_hat.shape}.")
     return _normalise_s_i_hat(s_i_hat)
 
 
@@ -904,7 +914,7 @@ def calibration_residuals(params, dataset, fixed_s_i_hat):
     """
     wavelengths = dataset["wavelengths"]
     C = np.asarray(params[: wavelengths.size], dtype=float)
-    s_i_hat = _normalise_s_i_hat(fixed_s_i_hat)
+    s_i_hat = source_stokes_per_channel(_normalise_s_i_hat(fixed_s_i_hat), wavelengths.size)
 
     residual_chunks = []
     for measured, sigma_xx, sigma_yy, sigma_xy in zip(
@@ -922,7 +932,7 @@ def calibration_residuals(params, dataset, fixed_s_i_hat):
                 dataset["nu"],
                 dataset["thickness"],
                 wl,
-                s_i_hat,
+                s_i_hat[c],
             )
             residual_chunks.append((pred - measured[:, c, :]).ravel())
 
@@ -954,7 +964,7 @@ def fit_calibration_parameters(dataset, fit_config):
     init_c = _as_float_array(
         fit_config.get("initial_C", np.full(n_channels, 3e-9)), expected_length=n_channels, name="initial_C"
     )
-    fixed_s_i_hat = _resolve_fixed_s_i_hat(fit_config)
+    fixed_s_i_hat = _resolve_fixed_s_i_hat(fit_config, dataset)
 
     c_relative_bounds = fit_config.get("c_relative_bounds")
     if c_relative_bounds is not None:
@@ -1062,6 +1072,10 @@ def _dispersion_residuals(params, dataset, dispersion_fn, s_i_hat):
     L = float(dataset["thickness"])
     C = np.asarray(dispersion_fn(wavelengths, *params), dtype=float)
     factors = 2.0 * np.pi * C * nu * L / wavelengths  # [n_channels]
+    s_channels = source_stokes_per_channel(s_i_hat, wavelengths.size)
+    general = not _is_ideal_shared_source(s_channels)
+    if not general:
+        s_i_hat = s_channels[0]
 
     chunks = []
     for measured, sigma_xx, sigma_yy, sigma_xy in zip(
@@ -1071,14 +1085,25 @@ def _dispersion_residuals(params, dataset, dispersion_fn, s_i_hat):
         dataset["sigma_xy_steps"],
     ):
         # measured: [n_pixels, n_channels, 2]
-        _, delta_wrap = invert_wrapped_retardance(measured, s_i_hat)  # [n_pixels, n_channels]
-
         delta_sigma = np.sqrt((sigma_xx - sigma_yy) ** 2 + 4.0 * sigma_xy**2)  # [n_pixels]
-
         phi_true = delta_sigma[:, np.newaxis] * factors[np.newaxis, :]  # [n_pixels, n_channels]
 
-        N_best = np.round((phi_true - delta_wrap) / np.pi)
-        residuals = phi_true - (N_best * np.pi + delta_wrap)
+        if general:
+            # Elliptical / per-channel source: the analytic stress fixes the retarder axis,
+            # so compare against the retardances consistent with the measurement on that axis.
+            # Channels whose source is parallel to the axis have no candidates and contribute a
+            # zero residual (no information), not a spurious one.
+            two_theta = np.arctan2(2 * sigma_xy, sigma_xx - sigma_yy)
+            n_max = int(np.ceil(np.nanmax(phi_true) / (2 * np.pi))) + 1 if phi_true.size else 1
+            cand = _general_retardance_candidates(measured, s_channels, two_theta, n_max)
+            diff = np.where(np.isnan(cand), np.inf, np.abs(cand - phi_true[..., np.newaxis]))
+            idx = np.argmin(diff, axis=-1)
+            nearest = np.take_along_axis(cand, idx[..., np.newaxis], axis=-1)[..., 0]
+            residuals = phi_true - np.where(np.isnan(nearest), phi_true, nearest)
+        else:
+            _, delta_wrap = invert_wrapped_retardance(measured, s_i_hat)  # [n_pixels, n_channels]
+            N_best = np.round((phi_true - delta_wrap) / np.pi)
+            residuals = phi_true - (N_best * np.pi + delta_wrap)
         chunks.append(residuals.ravel())
 
     return np.concatenate(chunks) if chunks else np.zeros(1, dtype=float)
@@ -1122,7 +1147,7 @@ def fit_dispersion_parameters(dataset, initial_C, fit_config):
     wavelengths = dataset["wavelengths"]
     n_channels = wavelengths.size
     initial_C = _as_float_array(initial_C, expected_length=n_channels, name="initial_C")
-    s_i_hat = _resolve_fixed_s_i_hat(fit_config)
+    s_i_hat = _resolve_fixed_s_i_hat(fit_config, dataset)
 
     model_name = fit_config.get("dispersion_model", "power_law")
 
@@ -1226,6 +1251,7 @@ def _write_report(report_path, profile, config):
         f"- Wavelengths (m): `{profile['wavelengths']}`",
         f"- C (1/Pa): `{profile['C']}`",
         f"- S_i_hat: `{profile['S_i_hat']}`",
+        f"- Source state: `{profile.get('source_measurement', {}).get('source', 'nominal')}`",
         "",
         "## Fit Metrics",
         "",
@@ -1266,9 +1292,8 @@ def _build_visual_diagnostics(dataset, fit_result):
     image = np.asarray(dataset["diagnostic_image"], dtype=float)
     load = float(dataset["diagnostic_load"])
     C = np.asarray(fit_result["C"], dtype=float)
-    S_i_hat = np.asarray(fit_result["S_i_hat"], dtype=float)
-
     H, W, n_channels, _ = image.shape
+    S_i_hat = source_stokes_per_channel(np.asarray(fit_result["S_i_hat"], dtype=float), n_channels)
     channel = int(min(1, n_channels - 1))
 
     if dataset["method"] == "brazilian_disk":
@@ -1300,7 +1325,7 @@ def _build_visual_diagnostics(dataset, fit_result):
         dataset["nu"],
         dataset["thickness"],
         dataset["wavelengths"][channel],
-        S_i_hat,
+        S_i_hat[channel],
     )
     pred_i0, _, _, _ = simulate_four_step_polarimetry(
         sigma_xx,
@@ -1310,7 +1335,7 @@ def _build_visual_diagnostics(dataset, fit_result):
         dataset["nu"],
         dataset["thickness"],
         dataset["wavelengths"][channel],
-        S_i_hat,
+        S_i_hat[channel],
         I0=1.0,
     )
 
@@ -1319,6 +1344,8 @@ def _build_visual_diagnostics(dataset, fit_result):
     I90 = image[:, :, channel, 2]
     I135 = image[:, :, channel, 3]
     S0, S1, S2 = compute_stokes_components(I0, I45, I90, I135)
+    # Corrected images are in dark-subtracted counts; scale the unit-intensity prediction by S0.
+    pred_i0 = pred_i0 * S0
     measured_s1, measured_s2 = compute_normalised_stokes(S0, S1, S2)
     measured_s = np.stack([measured_s1, measured_s2], axis=-1)
 
@@ -1435,8 +1462,16 @@ def run_calibration(config):
 
     provenance = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "dark_frame_file": _safe_relative_path(cfg["dark_frame_file"], profile_dir),
-        "blank_frame_file": _safe_relative_path(cfg["blank_frame_file"], profile_dir),
+        "optics_file": _safe_relative_path(cfg["optics_file"], profile_dir),
+        **{
+            key: _relative_reference_paths(cfg[key], profile_dir)
+            for key in (
+                "dark_frame_file",
+                "flat_frame_file",
+                "linear_blank_frame_file",
+                "source_blank_frame_file",
+            )
+        },
         "load_steps": provenance_steps,
         "diagnostics_file": _safe_relative_path(output_diagnostics, profile_dir),
         "diagnostics_plot_file": _safe_relative_path(output_diagnostics_plot, profile_dir),
@@ -1444,12 +1479,13 @@ def run_calibration(config):
     provenance.update(cfg["provenance"])
 
     profile = {
-        "version": 1,
+        "version": 2,
         "method": cfg["method"],
         "wavelengths": cfg["wavelengths"].tolist(),
         "C": fit_result["C"].tolist(),
         "S_i_hat": fit_result["S_i_hat"].tolist(),
-        "blank_correction": dataset["blank_correction"],
+        "detector_correction": dataset["detector_correction"],
+        "source_measurement": dataset["source_diagnostics"],
         "fit_metrics": fit_result["fit_metrics"],
         "provenance": provenance,
     }
@@ -1488,3 +1524,241 @@ def run_calibration(config):
         "diagnostics_file": output_diagnostics,
         "diagnostics_plot_file": output_diagnostics_plot,
     }
+
+
+# ---------------------------------------------------------------------------
+# Optics characterisation (camera + light source, independent of the material)
+# ---------------------------------------------------------------------------
+
+OPTICS_REFERENCE_KEYS = (
+    "dark_frame_file",
+    "flat_frame_file",
+    "linear_blank_frame_file",
+    "source_blank_frame_file",
+)
+
+# Thresholds for the optics checks; deliberately loose, they flag things worth a second look.
+GAIN_SPREAD_WARN = 0.10
+EFFICIENCY_WARN = 0.90
+SOURCE_DOLP_WARN = 0.95
+SOURCE_STD_WARN = 0.02
+
+
+def optics_checks(detector_correction, S_i_hat=None, source_diagnostics=None, nominal_S_i_hat=None):
+    """
+    Plain-language checks on a detector correction and measured source state.
+
+    Returns
+    -------
+    list of (level, message)
+        ``level`` is ``"ok"``, ``"note"`` or ``"warn"``.
+    """
+    checks = []
+    gain = np.asarray(detector_correction["gain"], dtype=float)
+    spread = gain.max(axis=1) - gain.min(axis=1)
+    if np.allclose(gain, 1.0):
+        checks.append(("note", "No flat field: per-angle gains assumed equal."))
+    elif np.any(spread > GAIN_SPREAD_WARN):
+        checks.append(
+            (
+                "warn",
+                f"Per-angle gain spread {np.round(spread, 3).tolist()} exceeds {GAIN_SPREAD_WARN}. "
+                "Check the flat really is unpolarised at the camera (polariser and QWP removed, "
+                "no oblique reflections).",
+            )
+        )
+    else:
+        checks.append(("ok", f"Per-angle gain spread per colour: {np.round(spread, 3).tolist()}."))
+
+    D = np.asarray(detector_correction.get("analyser_efficiency", np.ones(gain.shape[0])), dtype=float)
+    if np.allclose(D, 1.0):
+        checks.append(("note", "No linear blank: analyser efficiency assumed to be 1."))
+    elif np.any(D < EFFICIENCY_WARN):
+        checks.append(
+            (
+                "warn",
+                f"Analyser efficiency {np.round(D, 3).tolist()} is below {EFFICIENCY_WARN} for some colour. "
+                "Check the source polariser, or that the QWP was removed for the linear blank.",
+            )
+        )
+    else:
+        checks.append(("ok", f"Analyser efficiency per colour: {np.round(D, 3).tolist()}."))
+
+    if S_i_hat is not None and source_diagnostics is not None:
+        S = np.asarray(S_i_hat, dtype=float)
+        dolp = np.asarray(source_diagnostics["measured_dolp"], dtype=float)
+        std = np.max(np.asarray(source_diagnostics["spatial_std_S1_S2"], dtype=float), axis=-1)
+        nominal = source_stokes_per_channel(nominal_S_i_hat if nominal_S_i_hat is not None else S, S.shape[0])
+        circular = bool(np.all(np.abs(nominal[:, 2]) > 0.5))
+        if circular:
+            ell = np.asarray(source_diagnostics["ellipticity_deg"], dtype=float)
+            lin = np.linalg.norm(S[:, :2], axis=-1)
+            checks.append(
+                (
+                    "ok" if np.all(lin < 0.1) else "note",
+                    f"Circular source: residual linear part {np.round(lin, 3).tolist()} "
+                    f"(ellipticity {np.round(ell, 1).tolist()} deg; 45 is perfectly circular). "
+                    "The measured state per colour is used, so this is corrected for, not an error.",
+                )
+            )
+        else:
+            if np.any(dolp < SOURCE_DOLP_WARN):
+                checks.append(
+                    (
+                        "warn",
+                        f"Linear source DoLP {np.round(dolp, 3).tolist()} is below {SOURCE_DOLP_WARN}. "
+                        "Something depolarises or adds ellipticity (bath walls, fluid, stray light), "
+                        "or no linear blank was given.",
+                    )
+                )
+            else:
+                checks.append(("ok", f"Linear source DoLP per colour: {np.round(dolp, 3).tolist()}."))
+        if np.any(std > SOURCE_STD_WARN):
+            checks.append(
+                (
+                    "warn",
+                    f"Source state varies across the blank ROI (std of S1/S2 up to {np.round(std, 3).tolist()}). "
+                    "Use a blank ROI close to the region you analyse, or a smaller ROI.",
+                )
+            )
+        else:
+            checks.append(("ok", f"Source state uniform across the ROI (std {np.round(std, 3).tolist()})."))
+    else:
+        checks.append(("note", "No source blank: S_i_hat must be measured per experiment (blank_roi)."))
+    return checks
+
+
+def characterise_optics(config):
+    """
+    Characterise the camera and light source from reference images.
+
+    Parameters
+    ----------
+    config : dict
+        ``dark_frame_file``, ``flat_frame_file`` (+ ``flat_roi``), ``linear_blank_frame_file``
+        (+ ``linear_blank_roi``), ``source_blank_frame_file`` (+ ``source_blank_roi``), nominal
+        ``S_i_hat`` (required with a source blank), and ``output_profile`` / ``output_report``.
+        Each file key takes a path or a list of paths to average.
+
+    Returns
+    -------
+    dict
+        ``profile`` (written as JSON), ``checks``, ``profile_file`` and ``report_file``.
+    """
+    if not any(config.get(key) for key in OPTICS_REFERENCE_KEYS):
+        raise ValueError(f"Provide at least one of {list(OPTICS_REFERENCE_KEYS)}.")
+
+    refs = {
+        key: load_reference(config[key], loader=_load_and_validate_image) if config.get(key) else None
+        for key in OPTICS_REFERENCE_KEYS
+    }
+    shapes = {key: ref.shape for key, ref in refs.items() if ref is not None}
+    if len({shape for shape in shapes.values()}) > 1:
+        raise ValueError(f"All reference images must share one shape; got {shapes}.")
+    n_channels = next(iter(shapes.values()))[2]
+
+    correction = compute_detector_correction(
+        n_channels,
+        dark=refs["dark_frame_file"],
+        flat=refs["flat_frame_file"],
+        linear_blank=refs["linear_blank_frame_file"],
+        flat_roi=config.get("flat_roi"),
+        linear_blank_roi=config.get("linear_blank_roi"),
+    )
+
+    S_i_hat = diagnostics = None
+    nominal = config.get("S_i_hat")
+    if refs["source_blank_frame_file"] is not None:
+        if nominal is None:
+            raise ValueError("S_i_hat (nominal, e.g. [0, 0, 1]) is required with source_blank_frame_file.")
+        S_i_hat, diagnostics = measure_source_stokes(
+            refs["source_blank_frame_file"],
+            correction,
+            nominal_S_i_hat=nominal,
+            roi=config.get("source_blank_roi"),
+        )
+        diagnostics["source"] = "measured"
+
+    nominal_channels = None if nominal is None else source_stokes_per_channel(nominal, n_channels)
+    checks = optics_checks(correction, S_i_hat, diagnostics, nominal_channels)
+
+    output_profile = config.get("output_profile", "optics_profile.json")
+    output_report = config.get("output_report", os.path.splitext(output_profile)[0] + "_report.md")
+    for path in (output_profile, output_report):
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+    profile_dir = os.path.dirname(output_profile) or os.getcwd()
+
+    profile = {
+        "version": 1,
+        "kind": "optics",
+        "detector_correction": correction,
+        "nominal_S_i_hat": nominal,
+        "provenance": {
+            "generated_utc": datetime.now(timezone.utc).isoformat(),
+            **{key: _relative_reference_paths(config.get(key), profile_dir) for key in OPTICS_REFERENCE_KEYS},
+            **{key: config.get(key) for key in ("flat_roi", "linear_blank_roi", "source_blank_roi")},
+            **dict(config.get("provenance", {})),
+        },
+    }
+    if S_i_hat is not None:
+        profile["S_i_hat"] = S_i_hat.tolist()
+        profile["source_measurement"] = diagnostics
+
+    with open(output_profile, "w") as f:
+        json.dump(profile, f, indent=2)
+    _write_optics_report(output_report, profile, checks)
+
+    return {
+        "profile": profile,
+        "checks": checks,
+        "profile_file": output_profile,
+        "report_file": output_report,
+    }
+
+
+def _write_optics_report(path, profile, checks):
+    corr = profile["detector_correction"]
+    marks = {"ok": "OK", "note": "NOTE", "warn": "WARN"}
+    lines = ["# Optics Characterisation", "", f"- Generated: `{profile['provenance']['generated_utc']}`", ""]
+    lines += ["## Checks", ""] + [f"- **{marks[level]}**: {msg}" for level, msg in checks]
+    lines += ["", "## Detector correction", ""]
+    lines.append(f"- Dark offset [colour][0, 45, 90, 135]: `{np.round(corr['offset'], 3).tolist()}`")
+    lines.append(f"- Relative gain [colour][0, 45, 90, 135]: `{np.round(corr['gain'], 4).tolist()}`")
+    lines.append(f"- Analyser efficiency per colour: `{np.round(corr['analyser_efficiency'], 4).tolist()}`")
+    aolp = corr.get("diagnostics", {}).get("linear_blank_aolp_deg")
+    if aolp is not None:
+        lines.append(f"- Source polariser angle seen by camera (deg): `{np.round(aolp, 2).tolist()}`")
+    if "S_i_hat" in profile:
+        diag = profile["source_measurement"]
+        lines += ["", "## Source state", ""]
+        lines.append(f"- Nominal S_i_hat: `{profile['nominal_S_i_hat']}`")
+        lines.append(f"- Measured S_i_hat [colour][S1, S2, S3]: `{np.round(profile['S_i_hat'], 4).tolist()}`")
+        lines.append(f"- Ellipticity per colour (deg): `{np.round(diag['ellipticity_deg'], 2).tolist()}`")
+        lines.append(f"- Measured DoLP per colour: `{np.round(diag['measured_dolp'], 4).tolist()}`")
+        lines.append(
+            f"- Spatial std of S1, S2 per colour: `{np.round(diag['spatial_std_S1_S2'], 4).tolist()}`"
+        )
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def load_optics_profile(path):
+    """Load and validate an optics profile written by :func:`characterise_optics`."""
+    if not os.path.exists(path):
+        raise ValueError(f"Optics file not found: {path}")
+    with open(path, "r") as f:
+        profile = json5.load(f)
+    if profile.get("kind") != "optics" or "detector_correction" not in profile:
+        raise ValueError(
+            f"{path} is not an optics profile (expected kind 'optics' with detector_correction)."
+        )
+    corr = profile["detector_correction"]
+    n_channels = np.asarray(corr["gain"], dtype=float).shape[0]
+    for key in ("offset", "gain"):
+        if np.asarray(corr[key], dtype=float).shape != (n_channels, 4):
+            raise ValueError(f"Optics profile detector_correction.{key} must have shape ({n_channels}, 4).")
+    if "S_i_hat" in profile and np.asarray(profile["S_i_hat"]).shape != (n_channels, 3):
+        raise ValueError(f"Optics profile S_i_hat must have shape ({n_channels}, 3).")
+    return profile

@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 import photoelastimetry.io
+import photoelastimetry.reference
 from photoelastimetry.generate.disk import generate_synthetic_brazil_test
 from photoelastimetry.image import compute_normalised_stokes, compute_stokes_components
 
@@ -21,23 +22,28 @@ def prepare_experimental_data(params):
     data, _ = photoelastimetry.io.load_image(params["input_filename"])
     data = data.astype(float)
 
-    # Approximate blank response from a no-particle ROI in the input image.
-    # ROI order is [x1, x2, y1, y2].
+    # Detector correction (dark offset, per-angle gain from an unpolarised flat, analyser
+    # efficiency from a linear blank), then measure the incoming source state per colour in a
+    # particle-free ROI ([x1, x2, y1, y2]). The polarised blank is NOT used as a flat field.
+    def reference(key):
+        return photoelastimetry.reference.load_reference(params[key]) if key in params else None
+
+    correction = photoelastimetry.reference.compute_detector_correction(
+        data.shape[2],
+        dark=reference("dark_field"),
+        flat=reference("flat_field"),
+        linear_blank=reference("linear_blank"),
+        flat_roi=params.get("flat_roi"),
+        linear_blank_roi=params.get("linear_blank_roi"),
+    )
     blank_roi = params.get("blank_roi", [430, 530, 680, 810])
-    x1_blank, x2_blank, y1_blank, y2_blank = blank_roi
-    blank_medians = np.median(data[y1_blank:y2_blank, x1_blank:x2_blank, :, :], axis=(0, 1))
-
-    dark_field, _ = photoelastimetry.io.load_image(params["dark_field"])
-    dark_field = dark_field.astype(float)
-    dark_field_medians = np.median(dark_field, axis=(0, 1))
-
-    denominator = blank_medians - dark_field_medians
-    if np.any(denominator <= 0):
-        raise ValueError(f"Blank correction denominator must be positive. Got {denominator}.")
-
-    data = (data - dark_field_medians[np.newaxis, np.newaxis, :, :]) / denominator[
-        np.newaxis, np.newaxis, :, :
-    ]
+    S_i_hat, diagnostics = photoelastimetry.reference.measure_source_stokes(
+        data, correction, nominal_S_i_hat=params.get("S_i_hat", [0.0, 0.0, 1.0]), roi=blank_roi
+    )
+    params["S_i_hat"] = S_i_hat  # used for the synthetic comparison
+    print(f"Measured source S_i_hat per colour: {np.round(S_i_hat, 4).tolist()}")
+    print(f"Source ellipticity (deg): {np.round(diagnostics['ellipticity_deg'], 2).tolist()}")
+    data = photoelastimetry.reference.apply_detector_correction(data, correction)
 
     radius_px = params["radius_px"]
     center_px = params["centre_px"]

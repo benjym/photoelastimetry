@@ -5,6 +5,7 @@ This module implements the phase decomposed seeding method described in the pape
 to provide resolved optical retardance and stress invariants for later recovery.
 """
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -53,6 +54,193 @@ def _normalise_input_stokes_vector(S_i_hat):
     if S_i_hat.shape != (3,):
         raise ValueError(f"S_i_hat must have shape (2,) or (3,), got {S_i_hat.shape}")
     return S_i_hat
+
+
+def source_stokes_per_channel(S_i_hat, n_channels):
+    """
+    Return the incoming Stokes state as one ``[S1_hat, S2_hat, S3_hat]`` row per channel.
+
+    Accepts a single state of length 2 or 3 (shared by every channel) or an array of
+    shape ``(n_channels, 2)`` / ``(n_channels, 3)``. Two-component states get ``S3_hat = 0``.
+    """
+    S = np.asarray(S_i_hat, dtype=float)
+    if S.ndim == 1:
+        if S.size not in (2, 3):
+            raise ValueError(f"S_i_hat must have length 2 or 3, got {S.size}.")
+        S = np.broadcast_to(_normalise_input_stokes_vector(S), (n_channels, 3)).copy()
+    elif S.ndim == 2 and S.shape[0] == n_channels and S.shape[1] in (2, 3):
+        if S.shape[1] == 2:
+            S = np.concatenate([S, np.zeros((n_channels, 1))], axis=1)
+    else:
+        raise ValueError(
+            f"S_i_hat must have shape (2,), (3,), ({n_channels}, 2) or ({n_channels}, 3); got {S.shape}."
+        )
+    return S
+
+
+def _is_ideal_shared_source(S_channels, tol=1e-9):
+    """True when every channel shares one exactly linear or exactly circular source state."""
+    if not np.allclose(S_channels, S_channels[0], atol=tol, rtol=0):
+        return False
+    s = S_channels[0]
+    return abs(s[2]) <= tol or (abs(s[0]) <= tol and abs(s[1]) <= tol)
+
+
+# Smallest perpendicular source component (relative to the retarder axis) for which a channel
+# is treated as carrying retardance information.
+_MIN_SOURCE_LEVER = 1e-6
+
+
+def _general_retardance_candidates(s_lin, S_in, two_theta, n_max):
+    """
+    Candidate retardances for a linear retarder at fixed axis angle acting on any source state.
+
+    A linear retarder rotates the Stokes vector by ``delta`` about the equatorial axis
+    ``a = (cos 2theta, sin 2theta, 0)``. Projecting the measured linear Stokes components
+    onto ``b = (-sin 2theta, cos 2theta)`` gives ``R cos(delta + phi) = b . s`` where
+    ``(u, w) = (b . S_in, S3_in)``, ``R = |(u, w)|`` and ``phi = atan2(w, u)``.
+
+    Parameters
+    ----------
+    s_lin : ndarray, shape (P, C, 2)
+        Measured normalised linear Stokes components.
+    S_in : ndarray, shape (C, 3) or (P, C, 3)
+        Incoming Stokes state per channel.
+    two_theta : ndarray, shape (P,)
+        Twice the retarder axis angle.
+    n_max : int
+        Highest whole-wave order to include.
+
+    Returns
+    -------
+    ndarray, shape (P, C, K)
+        Candidate retardances (radians); NaN where negative, and all NaN for a channel whose
+        source is parallel to the retarder axis (it carries no retardance information).
+    """
+    c2 = np.cos(two_theta)[:, np.newaxis]
+    s2 = np.sin(two_theta)[:, np.newaxis]
+    S_in = np.broadcast_to(S_in, s_lin.shape[:-1] + (3,))
+    u = -s2 * S_in[..., 0] + c2 * S_in[..., 1]
+    w = S_in[..., 2]
+    R = np.hypot(u, w)
+    phi = np.arctan2(w, u)
+    m = -s2 * s_lin[..., 0] + c2 * s_lin[..., 1]
+    # When the source lies along the retarder axis (R -> 0) the channel carries no retardance
+    # information: return no candidates rather than inventing beta = pi/2 ones.
+    informative = R > _MIN_SOURCE_LEVER
+    beta = np.arccos(np.clip(np.divide(m, R, out=np.zeros_like(m), where=informative), -1.0, 1.0))
+
+    orders = 2 * np.pi * np.arange(-1, n_max + 2)
+    cands = np.concatenate(
+        [
+            (-phi + beta)[..., np.newaxis] + orders,
+            (-phi - beta)[..., np.newaxis] + orders,
+        ],
+        axis=-1,
+    )
+    cands = np.where(informative[..., np.newaxis], cands, np.nan)
+    return np.where(cands >= -1e-9, np.maximum(cands, 0.0), np.nan)
+
+
+def invert_general_source(S_m_hat, S_i_hat, wavelengths, C_values, nu, L, sigma_max=None, n_max=6):
+    """
+    Recover principal-stress orientation and difference for any (elliptical) source state.
+
+    Unlike :func:`invert_wrapped_retardance`, which assumes an exactly linear or exactly
+    circular source shared by all channels, this accepts a separate, generally elliptical
+    source per channel (e.g. a quarter-wave plate that is only quarter-wave at one
+    wavelength), as measured from a polarised blank.
+
+    The retarder axis is the direction perpendicular to the change in linear Stokes
+    components ``s - S_in`` (the component along the axis is conserved), averaged across
+    channels as an axial quantity. Both axis branches (theta and theta + pi/2, which
+    flip the sign of the rotation) are tested, and the per-channel retardance candidates
+    that agree best on a single principal-stress difference are selected.
+
+    Parameters
+    ----------
+    S_m_hat : ndarray, shape (..., C, 2)
+        Measured normalised Stokes components.
+    S_i_hat : array-like
+        Incoming state, shape (3,), (C, 3), or per-pixel (..., C, 3).
+    wavelengths, C_values : ndarray, shape (C,)
+        Wavelengths (m) and stress-optic coefficients (1/Pa).
+    nu, L : float
+        Solid fraction and thickness (m).
+    sigma_max : float, optional
+        Candidates above ``1.5 * sigma_max`` are rejected.
+    n_max : int
+        Highest whole-wave order searched.
+
+    Returns
+    -------
+    theta : ndarray, shape (...)
+        Principal-stress orientation in (-pi/2, pi/2].
+    delta_sigma : ndarray, shape (...)
+        Principal-stress difference (median of the per-channel estimates).
+    """
+    S_m_hat = np.asarray(S_m_hat, dtype=float)
+    base_shape = S_m_hat.shape[:-2]
+    n_channels = S_m_hat.shape[-2]
+    s = S_m_hat.reshape(-1, n_channels, 2)
+    P = s.shape[0]
+
+    S_i = np.asarray(S_i_hat, dtype=float)
+    if S_i.ndim <= 2:
+        S_in = source_stokes_per_channel(S_i, n_channels)
+    else:
+        S_in = S_i.reshape(-1, n_channels, S_i.shape[-1])
+        if S_in.shape[-1] != 3 or S_in.shape[0] != P:
+            raise ValueError(f"Per-pixel S_i_hat must have shape {base_shape + (n_channels, 3)}.")
+
+    factor = np.asarray(wavelengths, dtype=float) / (2 * np.pi * np.asarray(C_values, dtype=float) * nu * L)
+
+    d = s - S_in[..., :2]
+    A = np.sum(d[..., 0] ** 2 - d[..., 1] ** 2, axis=-1)
+    B = np.sum(2 * d[..., 0] * d[..., 1], axis=-1)
+    # 0.5 * atan2(B, A) is the axial mean direction of d (mod pi); the axis is perpendicular to it.
+    two_theta_0 = 0.5 * np.arctan2(B, A) + np.pi / 2
+
+    best_metric = np.full(P, np.inf)
+    best_sigma = np.zeros(P)
+    best_two_theta = two_theta_0.copy()
+    limit = None if sigma_max is None else 1.5 * sigma_max
+
+    for branch in (0.0, np.pi):
+        two_theta = two_theta_0 + branch
+        cand = _general_retardance_candidates(s, S_in, two_theta, n_max) * factor[:, np.newaxis]
+        # Channels with no candidates at all carry no information on this branch; they are left
+        # out of the agreement test. (Decided before the sigma_max cut, which instead rules out
+        # informative channels whose every candidate is too large.)
+        informative = np.any(np.isfinite(cand), axis=-1)
+        if limit is not None:
+            cand = np.where(cand <= limit, cand, np.nan)
+        filled = np.where(np.isnan(cand), np.inf, cand)
+        K = cand.shape[-1]
+        for anchor_c in range(n_channels):
+            for k in range(K):
+                target = cand[:, anchor_c, k]
+                ok = np.isfinite(target)
+                if not np.any(ok):
+                    continue
+                idx = np.argmin(np.abs(filled - target[:, np.newaxis, np.newaxis]), axis=-1)
+                chosen = np.take_along_axis(filled, idx[..., np.newaxis], axis=-1)[..., 0]
+                ok &= np.all(np.isfinite(chosen) | ~informative, axis=-1)
+                used = np.where(ok[:, np.newaxis] & informative, chosen, np.nan)
+                with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN rows are masked by ok
+                    metric = np.where(ok, np.nanvar(used, axis=-1), np.inf)
+                    median = np.nanmedian(used, axis=-1)
+                better = metric < best_metric
+                if np.any(better):
+                    best_metric[better] = metric[better]
+                    best_sigma[better] = median[better]
+                    best_two_theta[better] = two_theta[better]
+
+    theta = 0.5 * best_two_theta
+    theta = (theta + np.pi / 2) % np.pi - np.pi / 2
+    theta = np.where(theta <= -np.pi / 2, theta + np.pi, theta)
+    return theta.reshape(base_shape), best_sigma.reshape(base_shape)
 
 
 def _delta_sigma_to_retardance(delta_sigma, wavelengths, C_values, nu, L):
@@ -512,7 +700,21 @@ def phase_decomposed_seeding(
     if S_i_hat is None:
         # Default: linear horizontal polarization
         S_i_hat = np.array([1.0, 0.0, 0.0])
-    S_i_hat = _normalise_input_stokes_vector(S_i_hat)
+
+    n_channels = S_m_hat.shape[-2]
+    S_channels = source_stokes_per_channel(S_i_hat, n_channels)
+    if not _is_ideal_shared_source(S_channels):
+        # Measured (generally elliptical, per-channel) source: use the general inversion.
+        theta, delta_sigma = invert_general_source(
+            S_m_hat, S_channels, wavelengths, C_values, nu, L, sigma_max=sigma_max, n_max=n_max
+        )
+        if np.all(np.abs(S_channels[:, 2]) <= 1e-9):
+            # Purely linear sources cannot distinguish theta from theta + pi/2. Any S3 != 0 makes
+            # the two axis branches physically different and the inversion has already chosen.
+            theta = unwrap_angles_graph_cut(theta, quality=delta_sigma)
+        return _finish_seed(delta_sigma, theta, wavelengths, C_values, nu, L, correction_params)
+
+    S_i_hat = S_channels[0]
 
     # Vectorized inversion
     theta, delta_wrap = invert_wrapped_retardance(S_flat, S_i_hat)
@@ -590,6 +792,11 @@ def phase_decomposed_seeding(
     if correction_params and correction_params.get("unwrap_angles", False):
         unwrapped_theta = unwrap_angles_graph_cut(theta, quality=delta_sigma)
 
+    return _finish_seed(delta_sigma, unwrapped_theta, wavelengths, C_values, nu, L, correction_params)
+
+
+def _finish_seed(delta_sigma, unwrapped_theta, wavelengths, C_values, nu, L, correction_params):
+    """Apply optional disorder correction and package the seed."""
     # Apply disorder correction if enabled
     if correction_params and correction_params.get("enabled", False):
         order_param = correction_params.get("order_param")

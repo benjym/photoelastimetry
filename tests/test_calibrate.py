@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from photoelastimetry import calibrate, io
+from photoelastimetry import calibrate, io, reference
 from photoelastimetry.generate.disk import diametrical_stress_cartesian
 from photoelastimetry.image import simulate_four_step_polarimetry
 
@@ -114,7 +114,7 @@ def _make_synthetic_calibration_case(
         },
         "load_steps": load_steps,
         "dark_frame_file": str(dark_file),
-        "blank_frame_file": str(blank_file),
+        "flat_frame_file": str(blank_file),
         "fit": {
             "max_points": 1500,
             "seed": 11,
@@ -303,7 +303,7 @@ def _make_synthetic_coupon_case(tmp_path, noise_scale=0.0, source_state=None, lo
         },
         "load_steps": load_steps,
         "dark_frame_file": str(dark_file),
-        "blank_frame_file": str(blank_file),
+        "flat_frame_file": str(blank_file),
         "fit": {
             "max_points": 800,
             "seed": 3,
@@ -357,35 +357,22 @@ def test_fit_recovers_c_with_fixed_s_i_hat_from_synthetic_disk_data(tmp_path, no
     assert profile["fit_metrics"]["success"]
 
 
-def test_blank_correction_coefficients_and_application():
+def test_flat_correction_preserves_normalised_stokes():
     rng = np.random.default_rng(4)
-    corrected_true = rng.uniform(0.0, 1.0, size=(7, 9, 3, 4))
-
-    offset = np.array(
-        [
-            [0.01, 0.02, 0.03, 0.04],
-            [0.02, 0.03, 0.04, 0.05],
-            [0.03, 0.04, 0.05, 0.06],
-        ],
-        dtype=float,
-    )
-    scale = np.array(
-        [
-            [0.9, 0.85, 0.88, 0.91],
-            [0.95, 0.93, 0.94, 0.92],
-            [0.87, 0.89, 0.86, 0.90],
-        ],
-        dtype=float,
-    )
+    corrected_true = rng.uniform(0.1, 1.0, size=(7, 9, 3, 4))
+    offset = np.array([[0.01, 0.02, 0.03, 0.04], [0.02, 0.03, 0.04, 0.05], [0.03, 0.04, 0.05, 0.06]])
+    scale = np.array([[0.9, 0.85, 0.88, 0.91], [0.95, 0.93, 0.94, 0.92], [0.87, 0.89, 0.86, 0.90]])
 
     raw = corrected_true / scale[np.newaxis, np.newaxis, :, :] + offset[np.newaxis, np.newaxis, :, :]
     dark = np.broadcast_to(offset[np.newaxis, np.newaxis, :, :], raw.shape)
-    blank = np.broadcast_to((offset + 1.0 / scale)[np.newaxis, np.newaxis, :, :], raw.shape)
+    flat = np.broadcast_to((offset + 1.0 / scale)[np.newaxis, np.newaxis, :, :], raw.shape)
 
-    correction = calibrate.compute_blank_correction(dark, blank)
+    correction = reference.compute_detector_correction(dark=dark, flat=flat)
     corrected = calibrate.apply_blank_correction(raw, correction)
 
-    assert np.allclose(corrected, corrected_true, rtol=1e-7, atol=1e-7)
+    # Gains are relative, so the result equals the truth up to one factor per channel.
+    ratio = corrected / corrected_true
+    assert np.allclose(ratio, ratio[:1, :1, :, :1], rtol=1e-9)
 
 
 def test_validation_errors_for_bad_configuration(tmp_path):
@@ -471,7 +458,8 @@ def test_end_to_end_writes_profile_report_and_diagnostics(tmp_path):
         "wavelengths",
         "C",
         "S_i_hat",
-        "blank_correction",
+        "detector_correction",
+        "source_measurement",
         "fit_metrics",
         "provenance",
     }
